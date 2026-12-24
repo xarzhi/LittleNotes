@@ -1,0 +1,1936 @@
+//! 独立便签窗口：每张便签都有自己的可调整大小的窗口、随机纸色、所见即所得的
+//! 富文本编辑区，右上角提供窗口置顶与关闭按钮。
+//!
+//! 编辑区是一个自绘的富文本视图：正文是纯文本，格式以样式区间 + 行首块级前缀
+//! 保存（见 `richtext`），`editor` 负责排版与绘制；键盘输入、输入法、撤销与
+//! 复制粘贴由一个透明的 `Textarea` 承担，它只作为「输入引擎」藏在视图后面。
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::StyledImage as _;
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::*;
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use crate::editor::{self, EditorLayout, ImageResolver, LayoutColors, PaintState, RowKind};
+use crate::images;
+use crate::model::{UNTITLED, WindowGeometry, format_edited_at};
+use crate::native::set_always_on_top;
+use crate::richtext::{self, BlockKind, ColorKind, StyleFlag, StyleSpan};
+use crate::store::{NotesStore, UNCATEGORIZED};
+use crate::theme::{
+    MEDIUM, Paper, Palette, SEMIBOLD, category_color, c, palette, paper, ui_font_family,
+};
+use crate::ui::{dot, icon, icon_button, logo_mark};
+
+/// 便签窗口的默认尺寸。
+pub const NOTE_WINDOW_WIDTH: f32 = 400.;
+pub const NOTE_WINDOW_HEIGHT: f32 = 550.;
+/// 便签窗口允许的最小尺寸。
+pub const NOTE_WINDOW_MIN_WIDTH: f32 = 330.;
+pub const NOTE_WINDOW_MIN_HEIGHT: f32 = 400.;
+/// 光标闪烁的半个周期（毫秒），与系统常见文本光标节奏一致。
+const CARET_BLINK_INTERVAL_MS: u64 = 500;
+
+actions!(
+    xiaozhitiao,
+    [
+        FormatBold,
+        FormatItalic,
+        FormatUnderline,
+        FormatStrike,
+        FormatTodo,
+        FormatBullet,
+        FormatOrdered,
+        FormatQuote,
+        OpenLinkPanel,
+        ToggleTextColor,
+        ToggleHighlight,
+        InsertImage,
+    ]
+);
+
+/// 工具栏快捷键绑定：Windows 用 Ctrl，macOS 用 Cmd。
+///
+/// 全部选用字母键组合，避开 Windows 下 `Ctrl+Shift+数字` 这类因键盘布局
+/// 被转换成符号而匹配不上的组合。
+pub fn key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    let bindings = vec![
+        KeyBinding::new("cmd-b", FormatBold, None),
+        KeyBinding::new("cmd-i", FormatItalic, None),
+        KeyBinding::new("cmd-u", FormatUnderline, None),
+        KeyBinding::new("cmd-shift-x", FormatStrike, None),
+        KeyBinding::new("cmd-shift-t", FormatTodo, None),
+        KeyBinding::new("cmd-shift-l", FormatBullet, None),
+        KeyBinding::new("cmd-shift-o", FormatOrdered, None),
+        KeyBinding::new("cmd-shift-q", FormatQuote, None),
+        KeyBinding::new("cmd-k", OpenLinkPanel, None),
+        KeyBinding::new("cmd-shift-f", ToggleTextColor, None),
+        KeyBinding::new("cmd-shift-h", ToggleHighlight, None),
+        KeyBinding::new("cmd-shift-i", InsertImage, None),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let bindings = vec![
+        KeyBinding::new("ctrl-b", FormatBold, None),
+        KeyBinding::new("ctrl-i", FormatItalic, None),
+        KeyBinding::new("ctrl-u", FormatUnderline, None),
+        KeyBinding::new("ctrl-shift-x", FormatStrike, None),
+        KeyBinding::new("ctrl-shift-t", FormatTodo, None),
+        KeyBinding::new("ctrl-shift-l", FormatBullet, None),
+        KeyBinding::new("ctrl-shift-o", FormatOrdered, None),
+        KeyBinding::new("ctrl-shift-q", FormatQuote, None),
+        KeyBinding::new("ctrl-k", OpenLinkPanel, None),
+        KeyBinding::new("ctrl-shift-f", ToggleTextColor, None),
+        KeyBinding::new("ctrl-shift-h", ToggleHighlight, None),
+        KeyBinding::new("ctrl-shift-i", InsertImage, None),
+    ];
+    bindings
+}
+
+const TEXT_COLORS: [u32; 10] = [
+    0x2B2622, 0xD9534F, 0xE07B39, 0xC79A1E, 0x2E9B6B, 0x1F9C9C, 0x3B7DD8, 0x8558D6, 0xD45A8C,
+    0x8A8175,
+];
+
+const BACKGROUND_COLORS: [u32; 8] = [
+    0xFFF3B0, 0xFFE0C2, 0xFFD6E0, 0xE6DDFB, 0xD6E9FB, 0xD5F2E0, 0xF3E3C3, 0xE9E5DF,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    None,
+    Link,
+    TextColor,
+    BackgroundColor,
+}
+
+pub struct NoteWindowView {
+    store: Entity<NotesStore>,
+    note_id: String,
+    title_input: Entity<InputState>,
+    /// 隐藏的输入引擎：负责键盘输入、输入法、撤销与剪贴板；显示由自绘视图完成。
+    body_input: Entity<TextareaState>,
+    link_text_input: Entity<InputState>,
+    link_url_input: Entity<InputState>,
+    panel: Panel,
+    always_on_top: bool,
+    /// 最近一帧的排版结果，鼠标事件据此做命中测试。
+    layout: Rc<EditorLayout>,
+    /// 编辑区左上角在窗口里的坐标，由画布每帧写入。
+    content_origin: Rc<Cell<Point<Pixels>>>,
+    /// 图片原始尺寸缓存（键为图片目标）。
+    image_dims: HashMap<String, Option<(u32, u32)>>,
+    drag_anchor: Option<usize>,
+    /// 正文输入引擎当前是否持有焦点（由 Focus / Blur 事件维护）。
+    body_focused: bool,
+    /// 光标当前是否处于可见相位（闪烁用）。
+    caret_visible: bool,
+    /// 每次输入或移动光标都会递增，闪烁任务据此延后下一次相位切换。
+    caret_epoch: u64,
+    /// 上一帧看到的选区，用来发现键盘方向键等引起的选区移动。
+    last_selection: Range<usize>,
+    /// 窗口最近一次被移动 / 缩放后的边界，等待防抖后写入存储。
+    pending_bounds: Option<WindowGeometry>,
+    /// 边界变化计数：只有最后一次变化对应的防抖任务会真正落库。
+    bounds_gen: u64,
+    /// 当前已写入窗口（标题栏 / 任务栏）的标题，避免重复设置。
+    window_title: String,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl NoteWindowView {
+    pub fn new(
+        store: Entity<NotesStore>,
+        note_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let note = store.read(cx).note(&note_id).cloned();
+        let title_value = note.as_ref().map(|note| note.title.clone()).unwrap_or_default();
+        let window_title = note
+            .as_ref()
+            .map(|note| note.display_title().to_string())
+            .unwrap_or_else(|| UNTITLED.to_string());
+        window.set_window_title(&window_title);
+        let body_value = note.as_ref().map(|note| note.body.clone()).unwrap_or_default();
+
+        let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("无标题便签"));
+        title_input.update(cx, |state, cx| state.set_value(title_value, window, cx));
+
+        let body_input = cx.new(|cx| TextareaState::new(window, cx));
+        body_input.update(cx, |state, cx| state.set_value(body_value, window, cx));
+
+        let link_text_input = cx.new(|cx| InputState::new(window, cx).placeholder("显示文字"));
+        let link_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("链接地址，如 gpui.rs"));
+
+        let title_sub = cx.subscribe_in(
+            &title_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    let id = this.note_id.clone();
+                    this.store.update(cx, |store, cx| {
+                        store.set_title(&id, value, cx);
+                    });
+                }
+            },
+        );
+
+        // 输入引擎里的文字变了（打字、删除、粘贴、撤销……）：按文本差异平移样式区间并保存。
+        // 焦点事件用来维护光标闪烁的开关；选区 / 光标移动由后面的 observe 触发重绘。
+        let body_sub = cx.subscribe_in(
+            &body_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    let new_text = input.read(cx).value().to_string();
+                    this.sync_body_text(new_text, cx);
+                }
+                InputEvent::Focus => {
+                    this.body_focused = true;
+                    this.reset_caret_blink(cx);
+                }
+                InputEvent::Blur => {
+                    this.body_focused = false;
+                    this.caret_visible = true;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        // 输入引擎在方向键移动光标、拖选、内部光标相位变化时都会通知自己；
+        // 监听它以便自绘的光标与选区能跟着重绘。
+        let body_observe = cx.observe(&body_input, |_this, _input, cx| {
+            cx.notify();
+        });
+
+        let link_url_sub = cx.subscribe_in(
+            &link_url_input,
+            window,
+            |this: &mut Self, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_link(window, cx);
+                }
+            },
+        );
+
+        let store_sub = cx.observe_in(&store, window, |this: &mut Self, _store, window, cx| {
+            this.sync_from_store(window, cx);
+            cx.notify();
+        });
+
+        // 窗口移动或缩放：记录新边界，停顿后写入该便签的记录，下次打开时恢复。
+        let bounds_sub = cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+            this.on_bounds_changed(window, cx);
+        });
+
+        let weak_store = store.downgrade();
+        let release_sub = cx.on_release(move |this, cx| {
+            if let Some(store) = weak_store.upgrade() {
+                let id = this.note_id.clone();
+                let pending = this.pending_bounds;
+                store.update(cx, |store, cx| {
+                    // 关闭窗口时把还没落库的尺寸 / 位置立刻保存，再注销窗口登记。
+                    if let Some(geometry) = pending {
+                        store.set_window_geometry(&id, geometry, cx);
+                    }
+                    store.unregister_note_window(&id, cx);
+                });
+            }
+        });
+
+        // 光标闪烁：正文聚焦时每半个周期切换一次显隐；刚输入或点击过则先保持可见。
+        let mut seen_epoch = 0u64;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(CARET_BLINK_INTERVAL_MS))
+                    .await;
+                let updated = this.update(cx, |this, cx| {
+                    if !this.body_focused {
+                        this.caret_visible = true;
+                        seen_epoch = this.caret_epoch;
+                        return;
+                    }
+                    if this.caret_epoch != seen_epoch {
+                        seen_epoch = this.caret_epoch;
+                        this.caret_visible = true;
+                        cx.notify();
+                        return;
+                    }
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            store,
+            note_id,
+            title_input,
+            body_input,
+            link_text_input,
+            link_url_input,
+            panel: Panel::None,
+            always_on_top: false,
+            layout: Rc::new(EditorLayout::empty()),
+            content_origin: Rc::new(Cell::new(point(px(0.), px(0.)))),
+            image_dims: HashMap::new(),
+            drag_anchor: None,
+            body_focused: false,
+            caret_visible: true,
+            caret_epoch: 0,
+            last_selection: 0..0,
+            pending_bounds: None,
+            bounds_gen: 0,
+            window_title,
+            _subscriptions: vec![
+                title_sub,
+                body_sub,
+                body_observe,
+                link_url_sub,
+                store_sub,
+                bounds_sub,
+                release_sub,
+            ],
+        }
+    }
+
+    /// 窗口移动或缩放后调用：把最新的位置与尺寸记下来，稍等片刻再写数据库，
+    /// 避免拖动过程中每一帧都落库。
+    fn on_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = window.bounds();
+        let geometry = WindowGeometry {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
+        // 启动瞬间或最小化时可能出现异常的零尺寸，忽略掉。
+        if geometry.width < 50. || geometry.height < 50. {
+            return;
+        }
+        if self.pending_bounds == Some(geometry) {
+            return;
+        }
+        self.pending_bounds = Some(geometry);
+        self.bounds_gen = self.bounds_gen.wrapping_add(1);
+        let generation = self.bounds_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bounds_gen == generation {
+                    this.flush_pending_bounds(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn flush_pending_bounds(&mut self, cx: &mut Context<Self>) {
+        let Some(geometry) = self.pending_bounds.take() else {
+            return;
+        };
+        let id = self.note_id.clone();
+        self.store.update(cx, |store, cx| {
+            store.set_window_geometry(&id, geometry, cx);
+        });
+    }
+
+    /// 让标题栏 / 任务栏上的标题跟着便签标题走；标题为空时显示“无标题便签”。
+    fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .store
+            .read(cx)
+            .note(&self.note_id)
+            .map(|note| note.display_title().to_string())
+            .unwrap_or_else(|| UNTITLED.to_string());
+        if self.window_title != title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
+    fn sync_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_window_title(window, cx);
+        let Some(note) = self.store.read(cx).note(&self.note_id).cloned() else {
+            return;
+        };
+        if note.trashed {
+            return;
+        }
+        if self.title_input.read(cx).value().as_ref() != note.title {
+            self.title_input
+                .update(cx, |state, cx| state.set_value(note.title.clone(), window, cx));
+        }
+        if self.body_input.read(cx).value().as_ref() != note.body {
+            self.body_input
+                .update(cx, |state, cx| state.set_value(note.body.clone(), window, cx));
+        }
+    }
+
+    /// 输入引擎的正文变化后，同步样式区间与存储。
+    fn sync_body_text(&mut self, new_text: String, cx: &mut Context<Self>) {
+        self.commit_body(new_text, cx);
+        self.reset_caret_blink(cx);
+    }
+
+    /// 把新正文写回存储，并按文本差异平移已有的样式区间。
+    ///
+    /// 工具按钮先用 [`Self::replace_text`] 改文字、再改样式，而输入引擎的
+    /// `Change` 事件可能在之后才送达；这里同步写入后，迟到的 `Change`
+    /// 会发现正文已经一致而直接忽略，样式不会错位。
+    fn commit_body(&mut self, new_text: String, cx: &mut Context<Self>) {
+        let Some((old_text, old_styles)) = self
+            .store
+            .read(cx)
+            .note(&self.note_id)
+            .map(|note| (note.body.clone(), note.styles.clone()))
+        else {
+            return;
+        };
+        if old_text != new_text {
+            let new_styles = richtext::shift_styles(&old_styles, &old_text, &new_text);
+            let id = self.note_id.clone();
+            self.store.update(cx, |store, cx| {
+                store.set_doc(&id, new_text, new_styles, cx);
+            });
+        }
+    }
+
+    // ---------- 编辑辅助 ----------
+
+    fn focus_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.body_input.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    fn selected_range(&self, cx: &App) -> Range<usize> {
+        self.body_input.read(cx).selected_range()
+    }
+
+    /// 立刻让光标处于可见状态，并推迟下一次闪烁切换（输入、点击后都调用）。
+    fn reset_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn set_selection(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.body_input.read(cx).value().len();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        self.body_input.update(cx, |state, cx| {
+            state.set_selected_range(start..end, cx);
+            state.focus(window, cx);
+        });
+        self.reset_caret_blink(cx);
+    }
+
+    /// 用新全文替换正文（进入撤销栈），并设置新的选区与焦点。
+    fn replace_text(
+        &mut self,
+        new_text: String,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old_len = self.body_input.read(cx).value().len();
+        self.body_input.update(cx, |state, cx| {
+            state.set_selected_range(0..old_len, cx);
+            state.replace(new_text.clone(), window, cx);
+            state.set_selected_range(selection, cx);
+            state.focus(window, cx);
+        });
+        // 立即把新正文写入存储，紧随其后的样式修改才能作用在正确的区间上。
+        self.commit_body(new_text, cx);
+        self.reset_caret_blink(cx);
+    }
+
+    /// 只更新样式区间（不改文字）。
+    fn update_styles(&mut self, f: impl FnOnce(&[StyleSpan]) -> Vec<StyleSpan>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, old)) = self
+            .store
+            .read(cx)
+            .note(&self.note_id)
+            .map(|note| (note.body.clone(), note.styles.clone()))
+        else {
+            return;
+        };
+        let next = richtext::sanitize_styles(f(&old), &text);
+        let id = self.note_id.clone();
+        self.store.update(cx, |store, cx| {
+            store.set_doc(&id, text, next, cx);
+        });
+        self.focus_body(window, cx);
+        cx.notify();
+    }
+
+    /// 把 `start` 处插入 `inserted`，返回新全文与插入内容的字节区间。
+    fn insertion(text: &str, start: usize, inserted: &str) -> (String, Range<usize>) {
+        let start = start.min(text.len());
+        let mut new_text = String::with_capacity(text.len() + inserted.len());
+        new_text.push_str(&text[..start]);
+        new_text.push_str(inserted);
+        new_text.push_str(&text[start..]);
+        let range = start..start + inserted.len();
+        (new_text, range)
+    }
+
+    // ---------- 富文本格式化 ----------
+
+    fn apply_flag(
+        &mut self,
+        flag: StyleFlag,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, sel) = {
+            let state = self.body_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        if sel.is_empty() {
+            // 没有选中文字：插入一段占位文字并选中它，用户直接打字即可替换（样式保留）。
+            let (new_text, range) = Self::insertion(&text, sel.start, placeholder);
+            self.replace_text(new_text, range.clone(), window, cx);
+            self.update_styles(|styles| richtext::set_style_flag(styles, range, flag, true), window, cx);
+        } else {
+            self.update_styles(|styles| richtext::toggle_style(styles, sel, flag), window, cx);
+        }
+    }
+
+    fn apply_color_choice(&mut self, kind: ColorKind, hex: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, sel) = {
+            let state = self.body_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        self.panel = Panel::None;
+        if sel.is_empty() {
+            let placeholder = match kind {
+                ColorKind::Text => "彩色文字",
+                ColorKind::Background => "高亮文字",
+            };
+            let (new_text, range) = Self::insertion(&text, sel.start, placeholder);
+            self.replace_text(new_text, range.clone(), window, cx);
+            self.update_styles(|styles| richtext::set_color(styles, range, kind, hex), window, cx);
+        } else {
+            self.update_styles(|styles| richtext::set_color(styles, sel, kind, hex), window, cx);
+        }
+    }
+
+    fn apply_block(&mut self, kind: BlockKind, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, sel) = {
+            let state = self.body_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let edit = richtext::apply_block_prefix(&text, sel, kind);
+        self.replace_text(edit.value, edit.selection, window, cx);
+    }
+
+    // ---------- 工具栏快捷键 ----------
+
+    /// 快捷键只作用于正在编辑的正文：焦点在标题或链接输入框时不响应，
+    /// 避免误把占位文字插进正文。
+    fn body_focused(&self, window: &Window, cx: &App) -> bool {
+        self.body_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn on_format_bold(&mut self, _: &FormatBold, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_flag(StyleFlag::Bold, "加粗文字", window, cx);
+    }
+
+    fn on_format_italic(&mut self, _: &FormatItalic, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_flag(StyleFlag::Italic, "斜体文字", window, cx);
+    }
+
+    fn on_format_underline(
+        &mut self,
+        _: &FormatUnderline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_flag(StyleFlag::Underline, "下划线文字", window, cx);
+    }
+
+    fn on_format_strike(&mut self, _: &FormatStrike, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_flag(StyleFlag::Strike, "删除线文字", window, cx);
+    }
+
+    fn on_format_todo(&mut self, _: &FormatTodo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_block(BlockKind::Todo, window, cx);
+    }
+
+    fn on_format_bullet(&mut self, _: &FormatBullet, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_block(BlockKind::Bullet, window, cx);
+    }
+
+    fn on_format_ordered(&mut self, _: &FormatOrdered, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_block(BlockKind::Ordered, window, cx);
+    }
+
+    fn on_format_quote(&mut self, _: &FormatQuote, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.apply_block(BlockKind::Quote, window, cx);
+    }
+
+    fn on_open_link_panel(&mut self, _: &OpenLinkPanel, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.open_link_panel(window, cx);
+    }
+
+    fn on_toggle_text_color(
+        &mut self,
+        _: &ToggleTextColor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.toggle_color_panel(Panel::TextColor, cx);
+    }
+
+    fn on_toggle_highlight(
+        &mut self,
+        _: &ToggleHighlight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.body_focused(window, cx) {
+            return;
+        }
+        self.toggle_color_panel(Panel::BackgroundColor, cx);
+    }
+
+    fn on_insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_image(window, cx);
+    }
+
+    fn toggle_color_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.panel = if self.panel == panel { Panel::None } else { panel };
+        cx.notify();
+    }
+
+    fn open_link_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == Panel::Link {
+            self.panel = Panel::None;
+            cx.notify();
+            return;
+        }
+        let (text, range) = {
+            let state = self.body_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let selected = text
+            .get(range)
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        self.link_text_input
+            .update(cx, |state, cx| state.set_value(selected, window, cx));
+        self.link_url_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.panel = Panel::Link;
+        self.link_url_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn apply_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = richtext::normalize_url(&self.link_url_input.read(cx).value().to_string());
+        if url.is_empty() {
+            self.link_url_input
+                .update(cx, |state, cx| state.focus(window, cx));
+            return;
+        }
+        let label = self.link_text_input.read(cx).value().to_string();
+        let label = label.trim().to_string();
+        let (text, sel) = {
+            let state = self.body_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        self.panel = Panel::None;
+
+        if sel.is_empty() {
+            let label = if label.is_empty() { "链接文字".to_string() } else { label };
+            let (new_text, range) = Self::insertion(&text, sel.start, &label);
+            self.replace_text(new_text, range.clone(), window, cx);
+            self.update_styles(|styles| richtext::set_link(styles, range, Some(&url)), window, cx);
+            return;
+        }
+
+        let selected = text.get(sel.clone()).unwrap_or("").to_string();
+        if label.is_empty() || label == selected {
+            self.update_styles(|styles| richtext::set_link(styles, sel, Some(&url)), window, cx);
+        } else {
+            let range = sel.start..sel.start + label.len();
+            let new_text = format!("{}{}{}", &text[..sel.start], label, &text[sel.end..]);
+            self.replace_text(new_text, range.clone(), window, cx);
+            self.update_styles(|styles| richtext::set_link(styles, range, Some(&url)), window, cx);
+        }
+    }
+
+    /// 通过文件对话框选择一张图片，复制到数据目录后插入正文。
+    fn insert_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择要插入的图片")
+            .add_filter(
+                "图片",
+                &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "tif", "tiff"],
+            )
+            .pick_file();
+        let Some(path) = picked else {
+            return;
+        };
+        let alt = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("图片")
+            .to_string();
+        let imported = self.store.update(cx, |store, cx| store.import_image(path, cx));
+        match imported {
+            Ok(file_name) => {
+                let (value, range) = {
+                    let state = self.body_input.read(cx);
+                    (state.value().to_string(), state.selected_range())
+                };
+                let edit = richtext::apply_image(&value, range, &alt, &file_name);
+                self.panel = Panel::None;
+                self.replace_text(edit.value, edit.selection, window, cx);
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(err).title("插入图片失败"), cx);
+            }
+        }
+    }
+
+    fn toggle_todo_line(&mut self, line_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self.body_input.read(cx).value().to_string();
+        let sel = self.body_input.read(cx).selected_range();
+        if let Some(new_body) = richtext::toggle_todo_at_line(&body, line_index) {
+            self.replace_text(new_body, sel, window, cx);
+        }
+    }
+
+    fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.always_on_top = !self.always_on_top;
+        set_always_on_top(window, self.always_on_top);
+        cx.notify();
+    }
+
+    // ---------- 鼠标命中 ----------
+
+    /// 窗口坐标 → 正文里的字节位置（相对内容区坐标）。
+    fn index_at(&self, pos_x: Pixels, pos_y: Pixels) -> usize {
+        let origin = self.content_origin.get();
+        self.layout
+            .point_to_index(pos_x - origin.x, pos_y - origin.y)
+    }
+
+    /// 点击位置是否落在某个待办复选框上，返回所在行号。
+    fn todo_hit_at(&self, pos_x: Pixels, pos_y: Pixels) -> Option<usize> {
+        let origin = self.content_origin.get();
+        let x = pos_x - origin.x;
+        let y = pos_y - origin.y;
+        if x < px(0.) || y < px(0.) {
+            return None;
+        }
+        for row in &self.layout.rows {
+            if y >= row.y && y < row.y + row.height {
+                if let RowKind::Todo {
+                    line_index,
+                    first: true,
+                    ..
+                } = row.kind
+                {
+                    if x < row.indent {
+                        return Some(line_index);
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn link_at(&self, index: usize, cx: &App) -> Option<String> {
+        let note = self.store.read(cx).note(&self.note_id)?;
+        note.styles
+            .iter()
+            .find(|span| span.start <= index && index < span.end)
+            .and_then(|span| span.style.link.clone())
+    }
+
+    // ---------- 渲染：标题栏与工具栏 ----------
+
+    fn render_header(
+        &self,
+        p: &Palette,
+        paper: Paper,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on_top = self.always_on_top;
+        let drag_area = h_flex()
+            .id("note-window-drag")
+            .flex_1()
+            .h_full()
+            .gap_2()
+            .pl(px(12.))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .child(logo_mark(18., scale_factor))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(paper.ink.opacity(0.86))
+                    .child("小纸条"),
+            )
+            .child(dot(paper.muted.opacity(0.7), 2.5))
+            .child(div().text_xs().text_color(paper.muted).child("便签"));
+
+        let active_bg = paper.accent.opacity(if p.is_dark { 0.26 } else { 0.18 });
+        let pin = icon_button(
+            cx,
+            "note-window-pin",
+            IconName::Pin,
+            if on_top { "取消窗口置顶" } else { "置顶窗口" },
+            on_top,
+            paper.accent,
+            active_bg,
+            paper.muted,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_always_on_top(window, cx);
+        }));
+
+        let close = icon_button(
+            cx,
+            "note-window-close",
+            IconName::X,
+            "关闭便签",
+            false,
+            paper.accent,
+            paper.line,
+            paper.muted,
+        )
+        .on_click(|_, window, _| window.remove_window());
+
+        h_flex()
+            .h(px(38.))
+            .w_full()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(paper.line.opacity(0.7))
+            .child(drag_area)
+            .child(
+                h_flex()
+                    .pr(px(6.))
+                    .gap(px(1.))
+                    .child(pin)
+                    .child(close),
+            )
+            .into_any_element()
+    }
+
+    fn render_toolbar(&self, p: &Palette, paper: Paper, cx: &mut Context<Self>) -> AnyElement {
+        let dark = p.is_dark;
+        let divider = || div().w(px(1.)).h(px(15.)).bg(paper.line.opacity(0.9)).mx(px(2.));
+
+        h_flex()
+            .h(px(38.))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .px(px(6.))
+            .gap(px(0.))
+            .border_b_1()
+            .border_color(paper.line.opacity(0.6))
+            .child(
+                toolbar_button(cx, "rt-bold", IconName::Bold, "加粗", &FormatBold, false, paper, dark).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.apply_flag(StyleFlag::Bold, "加粗文字", window, cx);
+                    }),
+                ),
+            )
+            .child(
+                toolbar_button(cx, "rt-italic", IconName::Italic, "斜体", &FormatItalic, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_flag(StyleFlag::Italic, "斜体文字", window, cx);
+                    })),
+            )
+            .child(
+                toolbar_button(cx, "rt-underline", IconName::Underline, "下划线", &FormatUnderline, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_flag(StyleFlag::Underline, "下划线文字", window, cx);
+                    })),
+            )
+            .child(
+                toolbar_button(cx, "rt-strike", IconName::Strikethrough, "删除线", &FormatStrike, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_flag(StyleFlag::Strike, "删除线文字", window, cx);
+                    })),
+            )
+            .child(divider())
+            .child(
+                toolbar_button(cx, "rt-todo", IconName::ListTodo, "复选框", &FormatTodo, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_block(BlockKind::Todo, window, cx);
+                    })),
+            )
+            .child(
+                toolbar_button(cx, "rt-ul", IconName::List, "无序列表", &FormatBullet, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_block(BlockKind::Bullet, window, cx);
+                    })),
+            )
+            .child(
+                toolbar_button(cx, "rt-ol", IconName::ListOrdered, "有序列表", &FormatOrdered, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_block(BlockKind::Ordered, window, cx);
+                    })),
+            )
+            .child(
+                toolbar_button(cx, "rt-quote", IconName::Quote, "引用", &FormatQuote, false, paper, dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_block(BlockKind::Quote, window, cx);
+                    })),
+            )
+            .child(divider())
+            .child(
+                toolbar_button(
+                    cx,
+                    "rt-link",
+                    IconName::Link,
+                    "超链接",
+                    &OpenLinkPanel,
+                    self.panel == Panel::Link,
+                    paper,
+                    dark,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_link_panel(window, cx);
+                })),
+            )
+            .child(
+                toolbar_button(
+                    cx,
+                    "rt-color",
+                    IconName::Baseline,
+                    "字体颜色",
+                    &ToggleTextColor,
+                    self.panel == Panel::TextColor,
+                    paper,
+                    dark,
+                )
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.toggle_color_panel(Panel::TextColor, cx);
+                })),
+            )
+            .child(
+                toolbar_button(
+                    cx,
+                    "rt-bg",
+                    IconName::Highlighter,
+                    "字体背景颜色",
+                    &ToggleHighlight,
+                    self.panel == Panel::BackgroundColor,
+                    paper,
+                    dark,
+                )
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.toggle_color_panel(Panel::BackgroundColor, cx);
+                })),
+            )
+            .child(
+                toolbar_button(
+                    cx,
+                    "rt-image",
+                    IconName::ImagePlus,
+                    "插入图片（也可以直接粘贴图片）",
+                    &InsertImage,
+                    false,
+                    paper,
+                    dark,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.insert_image(window, cx);
+                })),
+            )
+            .child(div().flex_1())
+            .into_any_element()
+    }
+
+    fn render_color_panel(&self, paper: Paper, cx: &mut Context<Self>) -> AnyElement {
+        let (kind, label, colors): (ColorKind, &'static str, &'static [u32]) = match self.panel {
+            Panel::BackgroundColor => (ColorKind::Background, "背景颜色", &BACKGROUND_COLORS),
+            _ => (ColorKind::Text, "文字颜色", &TEXT_COLORS),
+        };
+        let mut swatches = h_flex().gap(px(4.)).items_center();
+        for (index, hex) in colors.iter().enumerate() {
+            let hex = *hex;
+            swatches = swatches.child(
+                div()
+                    .id(("rt-swatch", index))
+                    .size(px(22.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(paper.line.opacity(0.8)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_color_choice(kind, hex, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(15.))
+                            .rounded(px(5.))
+                            .bg(c(hex))
+                            .border_1()
+                            .border_color(c(0x000000).opacity(0.14)),
+                    ),
+            );
+        }
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(40.))
+            .px(px(12.))
+            .gap(px(8.))
+            .items_center()
+            .bg(paper.line.opacity(0.32))
+            .border_b_1()
+            .border_color(paper.line.opacity(0.6))
+            .child(div().text_xs().text_color(paper.muted).child(label))
+            .child(swatches)
+            .into_any_element()
+    }
+
+    fn render_link_panel(&self, paper: Paper, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(8.))
+            .bg(paper.line.opacity(0.32))
+            .border_b_1()
+            .border_color(paper.line.opacity(0.6))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().w(px(112.)).child(Input::new(&self.link_text_input).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.link_url_input).small()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("rt-link-cancel")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .label("取消")
+                            .on_click(cx.listener(|this: &mut Self, _, window, cx| {
+                                this.panel = Panel::None;
+                                this.focus_body(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rt-link-insert")
+                            .primary()
+                            .small()
+                            .compact()
+                            .icon(IconName::Check)
+                            .label("插入链接")
+                            .on_click(cx.listener(|this: &mut Self, _, window, cx| {
+                                this.apply_link(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    // ---------- 渲染：正文（所见即所得编辑区） ----------
+
+    fn render_content(
+        &mut self,
+        p: &Palette,
+        paper: Paper,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = p.is_dark;
+        let (note, categories, images_dir) = {
+            let store = self.store.read(cx);
+            (
+                store.note(&self.note_id).cloned(),
+                store.categories().to_vec(),
+                store.images_dir().to_path_buf(),
+            )
+        };
+        let Some(note) = note else {
+            return div().into_any_element();
+        };
+
+        let title = Input::new(&self.title_input)
+            .appearance(false)
+            .w_full()
+            .px(px(0.))
+            .py(px(0.))
+            .text_size(px(20.))
+            .line_height(px(28.))
+            .font_weight(FontWeight::BOLD);
+
+        // 分类选择标签。
+        let mut chip_names = categories.clone();
+        if !chip_names.iter().any(|name| name == UNCATEGORIZED) {
+            chip_names.push(UNCATEGORIZED.to_string());
+        }
+        let mut chips = h_flex().flex_wrap().gap(px(4.)).mt(px(6.)).items_center();
+        for (index, name) in chip_names.iter().enumerate() {
+            let is_uncategorized = name == UNCATEGORIZED;
+            let selected = if is_uncategorized {
+                !categories.contains(&note.category)
+            } else {
+                note.category == *name
+            };
+            let dot_color = if is_uncategorized {
+                paper.muted
+            } else {
+                category_color(name, dark)
+            };
+            let category_for_click = if is_uncategorized {
+                String::new()
+            } else {
+                name.clone()
+            };
+            chips = chips.child(
+                div()
+                    .id(("note-cat", index))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .border_1()
+                    .border_color(if selected {
+                        paper.accent.opacity(0.6)
+                    } else {
+                        paper.line.opacity(0.9)
+                    })
+                    .bg(if selected {
+                        paper.accent.opacity(if dark { 0.22 } else { 0.15 })
+                    } else {
+                        paper.line.opacity(0.0)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(paper.accent.opacity(0.6)))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let id = this.note_id.clone();
+                        let category = category_for_click.clone();
+                        this.store.update(cx, |store, cx| {
+                            store.set_category(&id, &category, cx);
+                        });
+                    }))
+                    .child(dot(dot_color, 5.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(if selected { SEMIBOLD } else { MEDIUM })
+                            .text_color(if selected { paper.ink } else { paper.muted })
+                            .child(name.clone()),
+                    ),
+            );
+        }
+
+        // 布局：按当前窗口宽度排版整篇便签。
+        let text = note.body.clone();
+        let styles = note.styles.clone();
+        let viewport = window.viewport_size();
+        let content_width = (viewport.width - px(32.) - px(12.)).max(px(140.));
+        let colors = LayoutColors {
+            ink: paper.ink,
+            muted: paper.muted,
+            link: if dark { c(0x8CC2F5) } else { c(0x2F6FD0) },
+            highlight_ink: c(0x2B2622),
+            accent: paper.accent,
+            selection: paper.accent.opacity(if dark { 0.34 } else { 0.26 }),
+            caret: paper.ink,
+        };
+        let family = ui_font_family();
+        let mut resolver = ImageResolver {
+            images_dir: &images_dir,
+            cache: &mut self.image_dims,
+        };
+        let layout = Rc::new(editor::build_layout(
+            window,
+            &text,
+            &styles,
+            content_width,
+            family,
+            &colors,
+            &mut resolver,
+        ));
+        self.layout = layout.clone();
+
+        let selected = self.selected_range(cx);
+        let focused = self.body_input.read(cx).focus_handle(cx).is_focused(window);
+        // 用方向键、拖选等方式挪了光标：记录新选区并重新开始闪烁（先亮后灭）。
+        if selected != self.last_selection {
+            self.last_selection = selected.clone();
+            self.caret_visible = true;
+            self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        }
+        let caret = if focused && self.caret_visible && selected.is_empty() {
+            Some(selected.start)
+        } else {
+            None
+        };
+
+        // 绘制层：选区、文字、光标都由画布绘制。
+        let origin_cell = self.content_origin.clone();
+        let layout_for_canvas = layout.clone();
+        let colors_for_canvas = colors.clone();
+        let selection_for_canvas = Some(selected.clone());
+        let text_len = text.len();
+        let text_canvas = canvas(
+            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
+                origin_cell.set(bounds.origin);
+            },
+            move |bounds: Bounds<Pixels>, _prepaint: (), window: &mut Window, cx: &mut App| {
+                let state = PaintState {
+                    colors: &colors_for_canvas,
+                    selection: selection_for_canvas.clone(),
+                    caret,
+                    text_len,
+                };
+                editor::paint_layout(&layout_for_canvas, bounds, &state, window, cx);
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        // 鼠标层：点击定位光标、拖拽或双击选中文字、点复选框切换待办。
+        // 悬停在正文上时显示文本光标（竖线），与标题输入框保持一致。
+        let mouse_layer = div()
+            .id("note-body-hit")
+            .absolute()
+            .inset_0()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, event: &MouseDownEvent, window, cx| {
+                    // 点在正文上由这里处理，阻止冒泡到外层，避免再触发「点空白跳到文末」。
+                    cx.stop_propagation();
+                    this.focus_body(window, cx);
+                    if let Some(line_index) = this.todo_hit_at(event.position.x, event.position.y) {
+                        this.drag_anchor = None;
+                        this.toggle_todo_line(line_index, window, cx);
+                        return;
+                    }
+                    let index = this.index_at(event.position.x, event.position.y);
+                    if event.modifiers.control {
+                        if let Some(url) = this.link_at(index, cx) {
+                            cx.open_url(&url);
+                            return;
+                        }
+                    }
+                    if event.click_count >= 2 {
+                        let text = this.body_input.read(cx).value().to_string();
+                        let range = word_range(&text, index);
+                        this.drag_anchor = Some(range.start);
+                        this.set_selection(range, window, cx);
+                    } else {
+                        this.drag_anchor = Some(index);
+                        this.set_selection(index..index, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(
+                |this: &mut Self, event: &MouseMoveEvent, window, cx| {
+                    let Some(anchor) = this.drag_anchor else {
+                        return;
+                    };
+                    if event.pressed_button.is_none() {
+                        this.drag_anchor = None;
+                        return;
+                    }
+                    let index = this.index_at(event.position.x, event.position.y);
+                    let range = if index >= anchor {
+                        anchor..index
+                    } else {
+                        index..anchor
+                    };
+                    this.set_selection(range, window, cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _event: &MouseUpEvent, _window, _cx| {
+                    this.drag_anchor = None;
+                }),
+            );
+
+        // 图片、图片说明与待办复选框是叠加在画布上的真实元素。
+        let mut overlays: Vec<AnyElement> = Vec::new();
+        for row in &layout.rows {
+            match &row.kind {
+                RowKind::Image {
+                    target,
+                    alt,
+                    width,
+                    height,
+                    missing: false,
+                } => {
+                    let path = images::resolve_target(&images_dir, target);
+                    overlays.push(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(row.y)
+                            .w(px(*width))
+                            .h(px(*height))
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(paper.line.opacity(0.7))
+                            .child(
+                                gpui_kit::img(path)
+                                    .w(px(*width))
+                                    .h(px(*height))
+                                    .object_fit(gpui_kit::ObjectFit::Contain),
+                            )
+                            .into_any_element(),
+                    );
+                    if !alt.is_empty() {
+                        overlays.push(
+                            div()
+                                .absolute()
+                                .left(px(2.))
+                                .top(row.y + px(*height) + px(3.))
+                                .text_size(px(11.))
+                                .text_color(paper.muted)
+                                .child(alt.clone())
+                                .into_any_element(),
+                        );
+                    }
+                }
+                RowKind::Todo {
+                    checked,
+                    first: true,
+                    ..
+                } => {
+                    let visible = row.height.min(px(editor::LINE_HEIGHT));
+                    let top = row.y + (visible - px(17.)) / 2.;
+                    overlays.push(
+                        div()
+                            .absolute()
+                            .left(px(1.))
+                            .top(top)
+                            .child(icon(
+                                if *checked {
+                                    IconName::SquareCheck
+                                } else {
+                                    IconName::Square
+                                },
+                                17.,
+                                if *checked { paper.accent } else { paper.muted },
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 隐藏的输入引擎：1×1 像素、完全透明，只负责接收键盘与输入法。
+        let store_for_paste = self.store.clone();
+        let body_for_paste = self.body_input.clone();
+        let view_for_paste = cx.entity().downgrade();
+        let paste_handler = move |item: &ClipboardItem, window: &mut Window, cx: &mut App| -> bool {
+            let mut from_image: Option<(Vec<u8>, String)> = None;
+            let mut from_file: Option<(PathBuf, String)> = None;
+            for entry in &item.entries {
+                match entry {
+                    ClipboardEntry::Image(image) => {
+                        from_image = Some((
+                            image.bytes.clone(),
+                            image.format.extension().to_string(),
+                        ));
+                        break;
+                    }
+                    ClipboardEntry::ExternalPaths(paths) => {
+                        if let Some(path) = paths
+                            .paths()
+                            .iter()
+                            .find(|path| images::supported_extension(path).is_some())
+                        {
+                            let alt = path
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .unwrap_or("图片")
+                                .to_string();
+                            from_file = Some((path.clone(), alt));
+                            break;
+                        }
+                    }
+                    ClipboardEntry::String(_) => {}
+                }
+            }
+
+            let imported: Result<(String, String), String> =
+                if let Some((bytes, ext)) = from_image {
+                    store_for_paste
+                        .update(cx, |store, cx| {
+                            store.import_image_bytes(&bytes, &ext, "剪贴板图片", cx)
+                        })
+                        .map(|name| (name, "剪贴板图片".to_string()))
+                } else if let Some((path, alt)) = from_file {
+                    store_for_paste
+                        .update(cx, |store, cx| store.import_image(path, cx))
+                        .map(|name| (name, alt))
+                } else {
+                    return false;
+                };
+
+            match imported {
+                Ok((file_name, alt)) => {
+                    let value = body_for_paste.read(cx).value().to_string();
+                    let range = body_for_paste.read(cx).selected_range();
+                    let edit = richtext::apply_image(&value, range, &alt, &file_name);
+                    let selection = edit.selection.clone();
+                    let new_value = edit.value;
+                    let committed = new_value.clone();
+                    body_for_paste.update(cx, |state, cx| {
+                        state.set_selected_range(0..new_value.len(), cx);
+                        state.replace(new_value, window, cx);
+                        state.set_selected_range(selection, cx);
+                    });
+                    // 剪贴板回调里输入引擎的 Change 事件未必送达，这里直接把新正文写回存储。
+                    let _ = view_for_paste.update(cx, |this, cx| {
+                        this.panel = Panel::None;
+                        this.commit_body(committed, cx);
+                        cx.notify();
+                    });
+                    true
+                }
+                Err(err) => {
+                    window.push_notification(Notification::error(err).title("插入图片失败"), cx);
+                    true
+                }
+            }
+        };
+        let hidden_input = div()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .size(px(1.))
+            .overflow_hidden()
+            .opacity(0.)
+            .child(
+                Textarea::new(&self.body_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .size_full()
+                    .px(px(0.))
+                    .py(px(0.))
+                    .on_paste(paste_handler),
+            );
+
+        let mut container = div()
+            .relative()
+            .flex_shrink_0()
+            .w(content_width)
+            .h(layout.total_height + px(18.))
+            .child(text_canvas);
+        for overlay in overlays {
+            container = container.child(overlay);
+        }
+        // 鼠标层放在最上面：点击图片、复选框区域也由它统一定位光标或切换待办。
+        container = container.child(mouse_layer);
+
+        // 水平内边距由外层内容区统一提供（px(16.)），这里不再重复叠加，
+        // 否则正文会相对标题多缩进一层，且超出按 viewport 计算的排版宽度被裁切。
+        let scroll = div()
+            .id("note-body-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(container);
+
+        let body = div()
+            .id("note-body-pane")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .mt(px(8.))
+            .child(hidden_input)
+            .child(scroll)
+            // 点在正文内容下方的空白处：把光标放到全文末尾（最后一行最后一个字后面）。
+            // 点在正文上的事件已在 mouse_layer 里阻止冒泡，不会走到这里。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    let end = this.body_input.read(cx).value().len();
+                    this.set_selection(end..end, window, cx);
+                }),
+            );
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(16.))
+            .pt(px(10.))
+            .pb(px(4.))
+            .child(title)
+            .child(chips)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_unavailable(
+        &mut self,
+        p: &Palette,
+        paper: Paper,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let trashed = self
+            .store
+            .read(cx)
+            .note(&self.note_id)
+            .map(|note| note.trashed)
+            .unwrap_or(false);
+        let (title, description) = if trashed {
+            (
+                "这张便签已移到回收站",
+                "可以在主窗口的回收站里恢复，恢复后它还会回到这个小窗口里。",
+            )
+        } else {
+            (
+                "这张便签已经不存在了",
+                "它可能已经被彻底删除，关闭这个小窗口即可。",
+            )
+        };
+
+        let open_main = Button::new("note-open-main")
+            .outline()
+            .small()
+            .label("打开主窗口")
+            .on_click(cx.listener(|this: &mut Self, _, _window, cx| {
+                this.store.update(cx, |store, cx| {
+                    store.activate_main_window(cx);
+                });
+            }));
+        let close = Button::new("note-close-unavailable")
+            .primary()
+            .small()
+            .label("关闭窗口")
+            .on_click(|_, window, _| window.remove_window());
+
+        v_flex()
+            .size_full()
+            .bg(paper.bg)
+            .text_color(paper.ink)
+            .child(self.render_header(p, paper, window.scale_factor(), cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .px(px(30.))
+                    .gap_2()
+                    .child(icon(IconName::CircleAlert, 30., p.muted))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(SEMIBOLD)
+                            .text_color(paper.ink)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(paper.muted)
+                            .text_center()
+                            .line_height(px(19.))
+                            .child(description),
+                    )
+                    .child(h_flex().gap_2().mt_2().child(open_main).child(close)),
+            )
+            .into_any_element()
+    }
+}
+
+/// 双击选词：从字节位置向两侧扩展到同一段单词（中文按连续汉字处理）。
+/// 把点击位置附近的「词」扩成一个选区：英文 / 数字按连续字符，中文取点中的那个字。
+fn word_range(text: &str, index: usize) -> Range<usize> {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    let is_cjk = |ch: char| {
+        matches!(
+            ch as u32,
+            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
+        )
+    };
+    if let Some(ch) = text[index..].chars().next() {
+        if is_cjk(ch) {
+            return index..index + ch.len_utf8();
+        }
+    }
+    let is_word = |ch: char| (ch.is_alphanumeric() && !is_cjk(ch)) || ch == '_' || ch == '-';
+    let mut start = index;
+    while start > 0 {
+        let Some(prev) = text[..start].chars().next_back() else {
+            break;
+        };
+        if is_word(prev) {
+            start -= prev.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut end = index;
+    while end < text.len() {
+        let Some(next) = text[end..].chars().next() else {
+            break;
+        };
+        if is_word(next) {
+            end += next.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+fn toolbar_button(
+    cx: &App,
+    id: &'static str,
+    icon_name: IconName,
+    tooltip: &'static str,
+    action: &dyn Action,
+    active: bool,
+    paper: Paper,
+    dark: bool,
+) -> Button {
+    let active_bg = paper.accent.opacity(if dark { 0.26 } else { 0.18 });
+    icon_button(
+        cx,
+        id,
+        icon_name,
+        tooltip,
+        active,
+        paper.accent,
+        active_bg,
+        paper.ink.opacity(0.72),
+    )
+    // 悬停提示里顺带展示对应的快捷键。
+    .tooltip_with_action(SharedString::from(tooltip), action, None)
+}
+
+// ---------- 窗口创建 ----------
+
+fn note_window_options(bounds: Bounds<Pixels>, title: String) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(NOTE_WINDOW_MIN_WIDTH), px(NOTE_WINDOW_MIN_HEIGHT))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        app_owns_titlebar_drag: true,
+        kind: WindowKind::Normal,
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        window_background: WindowBackgroundAppearance::Opaque,
+        app_id: Some("com.xiaozhitiao.notes.note".to_string()),
+        ..Default::default()
+    }
+}
+
+/// 计算新便签窗口的默认位置：相对主窗口（或屏幕居中）依次错开。
+pub fn next_note_origin(store: &NotesStore, main_bounds: Option<Bounds<Pixels>>, cx: &App) -> Point<Pixels> {
+    let cascade = (store.note_window_count() % 6) as f32;
+    let base = main_bounds.unwrap_or_else(|| {
+        Bounds::centered(
+            None,
+            size(px(NOTE_WINDOW_WIDTH), px(NOTE_WINDOW_HEIGHT)),
+            cx,
+        )
+    });
+    let offset_x = if main_bounds.is_some() { 150. } else { 0. };
+    let offset_y = if main_bounds.is_some() { 80. } else { 0. };
+    point(
+        base.origin.x + px(offset_x + cascade * 28.),
+        base.origin.y + px(offset_y + cascade * 26.),
+    )
+}
+
+/// 把保存过的位置与尺寸还原成窗口边界（并保证它仍在某块屏幕的可见范围内）。
+fn restored_bounds(geometry: WindowGeometry, cx: &App) -> Bounds<Pixels> {
+    let restored = Bounds {
+        origin: point(px(geometry.x), px(geometry.y)),
+        size: size(
+            px(geometry.width.max(NOTE_WINDOW_MIN_WIDTH)),
+            px(geometry.height.max(NOTE_WINDOW_MIN_HEIGHT)),
+        ),
+    };
+    fit_to_displays(restored, cx)
+}
+
+/// 保证窗口至少有一部分落在某块屏幕的可见区域里：
+/// - 与某块屏幕有交集时，把标题栏与左侧可抓取区域约束在屏幕内；
+/// - 完全在屏幕外（例如拔掉了外接显示器）时，保留原来的尺寸并挪回主屏居中。
+fn fit_to_displays(mut bounds: Bounds<Pixels>, cx: &App) -> Bounds<Pixels> {
+    let displays = cx.displays();
+    if displays.is_empty() {
+        return bounds;
+    }
+    let areas: Vec<Bounds<Pixels>> = displays
+        .iter()
+        .map(|display| display.visible_bounds())
+        .collect();
+    if let Some(area) = areas.iter().find(|area| area.intersects(&bounds)) {
+        let min_x = area.origin.x - bounds.size.width + px(120.);
+        let max_x = area.origin.x + area.size.width - px(90.);
+        let min_y = area.origin.y;
+        let max_y = area.origin.y + area.size.height - px(48.);
+        bounds.origin.x = if min_x <= max_x {
+            bounds.origin.x.clamp(min_x, max_x)
+        } else {
+            area.origin.x
+        };
+        bounds.origin.y = if min_y <= max_y {
+            bounds.origin.y.clamp(min_y, max_y)
+        } else {
+            area.origin.y
+        };
+        return bounds;
+    }
+    let primary = cx.primary_display().map(|display| display.visible_bounds());
+    let area = primary.unwrap_or(areas[0]);
+    let width = bounds.size.width.min(area.size.width);
+    let height = bounds.size.height.min(area.size.height);
+    Bounds::centered_at(area.center(), size(width, height))
+}
+
+/// 打开某张便签的独立窗口；如果它已经打开，则激活已有窗口。
+pub fn open_note_window(
+    store: Entity<NotesStore>,
+    note_id: String,
+    origin: Option<Point<Pixels>>,
+    cx: &mut App,
+) {
+    let already_open = store.update(cx, |store, cx| store.focus_note_window(&note_id, cx));
+    if already_open {
+        return;
+    }
+
+    let saved_geometry = store.read(cx).note(&note_id).and_then(|note| note.window);
+    let bounds = match saved_geometry {
+        // 这张便签以前打开过（或挪动过窗口）：回到上次的位置和尺寸。
+        Some(geometry) => restored_bounds(geometry, cx),
+        None => {
+            let origin = origin.unwrap_or_else(|| {
+                let main_bounds = {
+                    let handle = store.read(cx).main_window_handle();
+                    handle
+                        .and_then(|handle| handle.update(cx, |_, window, _| window.bounds()).ok())
+                };
+                next_note_origin(store.read(cx), main_bounds, cx)
+            });
+            // 新便签窗口的默认尺寸可在设置页「新建便签的默认值」里调整。
+            let (default_w, default_h) = store.read(cx).settings().default_note_size.dimensions();
+            let fresh = Bounds {
+                origin,
+                size: size(px(default_w), px(default_h)),
+            };
+            fit_to_displays(fresh, cx)
+        }
+    };
+    let title = store
+        .read(cx)
+        .note(&note_id)
+        .map(|note| note.display_title().to_string())
+        .unwrap_or_else(|| UNTITLED.to_string());
+    let options = note_window_options(bounds, title);
+    let store_for_build = store.clone();
+    let id_for_build = note_id.clone();
+    let store_for_view = store;
+    let id_for_view = note_id;
+
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        let handle = window.window_handle();
+        store_for_build.update(cx, |store, cx| {
+            store.register_note_window(&id_for_build, handle, cx);
+        });
+        cx.new(|cx| NoteWindowView::new(store_for_view, id_for_view, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+impl Render for NoteWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let dark = store.is_dark();
+        let note = store.note(&self.note_id).filter(|note| !note.trashed).cloned();
+        let p = palette(dark);
+        let font = ui_font_family();
+
+        let body: AnyElement = match note {
+            None => {
+                self.render_unavailable(&p, paper(crate::model::NoteColor::Stone, dark), window, cx)
+            }
+            Some(note) => {
+                let paper = paper(note.color, dark);
+                let words = note.word_count();
+                let images = richtext::image_count(&note.body);
+                let stats = if images > 0 {
+                    format!("{words} 字 · {images} 张图片")
+                } else {
+                    format!("{words} 字")
+                };
+                let status_color = if store.save_failed() { p.danger } else { p.success };
+                let status_text = if store.save_failed() { "保存失败" } else { "已保存" };
+                let edited = format_edited_at(note.updated_at, chrono::Local::now());
+
+                let panels: AnyElement = match self.panel {
+                    Panel::Link => self.render_link_panel(paper, cx),
+                    Panel::TextColor | Panel::BackgroundColor => self.render_color_panel(paper, cx),
+                    Panel::None => div().into_any_element(),
+                };
+
+                let footer = h_flex()
+                    .h(px(36.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .items_center()
+                    .px(px(14.))
+                    .border_t_1()
+                    .border_color(paper.line.opacity(0.7))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(paper.muted)
+                                    .child(stats),
+                            )
+                            .child(dot(paper.muted.opacity(0.55), 3.))
+                            .child(dot(status_color, 5.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(paper.muted)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(paper.muted)
+                            .child(format!("编辑于 {edited}")),
+                    );
+
+                v_flex()
+                    .size_full()
+                    .bg(paper.bg)
+                    .text_color(paper.ink)
+                    .border_1()
+                    .border_color(paper.line.opacity(0.8))
+                    .on_action(cx.listener(Self::on_format_bold))
+                    .on_action(cx.listener(Self::on_format_italic))
+                    .on_action(cx.listener(Self::on_format_underline))
+                    .on_action(cx.listener(Self::on_format_strike))
+                    .on_action(cx.listener(Self::on_format_todo))
+                    .on_action(cx.listener(Self::on_format_bullet))
+                    .on_action(cx.listener(Self::on_format_ordered))
+                    .on_action(cx.listener(Self::on_format_quote))
+                    .on_action(cx.listener(Self::on_open_link_panel))
+                    .on_action(cx.listener(Self::on_toggle_text_color))
+                    .on_action(cx.listener(Self::on_toggle_highlight))
+                    .on_action(cx.listener(Self::on_insert_image))
+                    .child(self.render_header(&p, paper, window.scale_factor(), cx))
+                    .child(self.render_toolbar(&p, paper, cx))
+                    .child(panels)
+                    .child(self.render_content(&p, paper, window, cx))
+                    .child(footer)
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .size_full()
+            .font_family(font)
+            .bg(p.bg)
+            .text_color(p.text)
+            .child(body)
+    }
+}
