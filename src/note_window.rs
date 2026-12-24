@@ -6,10 +6,12 @@
 //! 复制粘贴由一个透明的 `Textarea` 承担，它只作为「输入引擎」藏在视图后面。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::Selectable;
 use gpui_kit::prelude::StyledImage as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::*;
@@ -813,12 +815,132 @@ impl NoteWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let on_top = self.always_on_top;
-        let drag_area = h_flex()
-            .id("note-window-drag")
-            .flex_1()
+        let dark = p.is_dark;
+        let (categories, current) = {
+            let store = self.store.read(cx);
+            (
+                store.categories().to_vec(),
+                store
+                    .note(&self.note_id)
+                    .map(|note| note.category.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        let current_is_uncategorized =
+            current.is_empty() || !categories.iter().any(|name| name == &current);
+        let current_label = if current_is_uncategorized {
+            UNCATEGORIZED.to_string()
+        } else {
+            current.clone()
+        };
+        let current_dot = if current_is_uncategorized {
+            paper.muted
+        } else {
+            category_color(&current, dark)
+        };
+
+        // 顶部分组按钮：只展示当前分组，点击弹出全部分组供切换。
+        let store_for_pick = self.store.clone();
+        let note_id_for_pick = self.note_id.clone();
+        let list_palette = *p;
+        let list_categories = categories.clone();
+        let list_current = current.clone();
+        let category_popover = Popover::new("note-category-popover")
+            .anchor(Anchor::TopLeft)
+            .offset(px(6.))
+            .trigger(CategoryTrigger {
+                label: current_label.into(),
+                dot_color: current_dot,
+                paper,
+                dark,
+                open: false,
+            })
+            .content(move |_state, _window, cx| {
+                let popover = cx.entity().downgrade();
+                let mut list = v_flex().w(px(178.)).p(px(4.)).gap(px(2.));
+                let current_uncategorized = list_current.is_empty()
+                    || !list_categories.iter().any(|name| name == &list_current);
+                let option_count = list_categories.len() + 1;
+                for index in 0..option_count {
+                    let (label, value, dot_color, selected) = if index < list_categories.len() {
+                        let name = &list_categories[index];
+                        (
+                            name.clone(),
+                            name.clone(),
+                            category_color(name, dark),
+                            list_current == *name,
+                        )
+                    } else {
+                        (
+                            UNCATEGORIZED.to_string(),
+                            String::new(),
+                            list_palette.muted,
+                            current_uncategorized,
+                        )
+                    };
+                    let store = store_for_pick.clone();
+                    let note_id = note_id_for_pick.clone();
+                    let popover_for_click = popover.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("note-category-option", index))
+                            .h(px(30.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(7.))
+                            .rounded(px(7.))
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                list_palette.accent_soft
+                            } else {
+                                list_palette.surface.opacity(0.)
+                            })
+                            .hover(move |style| {
+                                style.bg(if selected {
+                                    list_palette.accent_soft
+                                } else {
+                                    list_palette.surface_hover
+                                })
+                            })
+                            .on_click(move |_, window, cx| {
+                                store.update(cx, |store, cx| {
+                                    store.set_category(&note_id, &value, cx);
+                                });
+                                let _ = popover_for_click
+                                    .update(cx, |state, cx| state.dismiss(window, cx));
+                            })
+                            .child(dot(dot_color, 6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .font_weight(if selected { SEMIBOLD } else { MEDIUM })
+                                    .text_color(if selected {
+                                        list_palette.text
+                                    } else {
+                                        list_palette.text_soft
+                                    })
+                                    .child(label),
+                            )
+                            .child(if selected {
+                                icon(IconName::Check, 13., list_palette.accent).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    );
+                }
+                list.into_any_element()
+            });
+
+        let brand = h_flex()
+            .id("note-window-brand")
             .h_full()
-            .gap_2()
+            .items_center()
+            .gap(px(8.))
             .pl(px(12.))
+            .pr(px(4.))
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |_, window, _| {
                 window.start_window_move();
@@ -830,9 +952,16 @@ impl NoteWindowView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(paper.ink.opacity(0.86))
                     .child("小纸条"),
-            )
-            .child(dot(paper.muted.opacity(0.7), 2.5))
-            .child(div().text_xs().text_color(paper.muted).child("便签"));
+            );
+
+        let drag_spacer = div()
+            .id("note-window-drag")
+            .flex_1()
+            .h_full()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            });
 
         let active_bg = paper.accent.opacity(if p.is_dark { 0.26 } else { 0.18 });
         let pin = icon_button(
@@ -865,9 +994,12 @@ impl NoteWindowView {
             .h(px(38.))
             .w_full()
             .flex_shrink_0()
+            .items_center()
             .border_b_1()
             .border_color(paper.line.opacity(0.7))
-            .child(drag_area)
+            .child(brand)
+            .child(category_popover)
+            .child(drag_spacer)
             .child(
                 h_flex()
                     .pr(px(6.))
@@ -887,7 +1019,7 @@ impl NoteWindowView {
             .w_full()
             .flex_shrink_0()
             .items_center()
-            .px(px(6.))
+            .px(px(4.))
             .gap(px(0.))
             .border_b_1()
             .border_color(paper.line.opacity(0.6))
@@ -1115,11 +1247,10 @@ impl NoteWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dark = p.is_dark;
-        let (note, categories, images_dir) = {
+        let (note, images_dir) = {
             let store = self.store.read(cx);
             (
                 store.note(&self.note_id).cloned(),
-                store.categories().to_vec(),
                 store.images_dir().to_path_buf(),
             )
         };
@@ -1135,69 +1266,6 @@ impl NoteWindowView {
             .text_size(px(20.))
             .line_height(px(28.))
             .font_weight(FontWeight::BOLD);
-
-        // 分类选择标签。
-        let mut chip_names = categories.clone();
-        if !chip_names.iter().any(|name| name == UNCATEGORIZED) {
-            chip_names.push(UNCATEGORIZED.to_string());
-        }
-        let mut chips = h_flex().flex_wrap().gap(px(4.)).mt(px(6.)).items_center();
-        for (index, name) in chip_names.iter().enumerate() {
-            let is_uncategorized = name == UNCATEGORIZED;
-            let selected = if is_uncategorized {
-                !categories.contains(&note.category)
-            } else {
-                note.category == *name
-            };
-            let dot_color = if is_uncategorized {
-                paper.muted
-            } else {
-                category_color(name, dark)
-            };
-            let category_for_click = if is_uncategorized {
-                String::new()
-            } else {
-                name.clone()
-            };
-            chips = chips.child(
-                div()
-                    .id(("note-cat", index))
-                    .h(px(22.))
-                    .px(px(7.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .border_1()
-                    .border_color(if selected {
-                        paper.accent.opacity(0.6)
-                    } else {
-                        paper.line.opacity(0.9)
-                    })
-                    .bg(if selected {
-                        paper.accent.opacity(if dark { 0.22 } else { 0.15 })
-                    } else {
-                        paper.line.opacity(0.0)
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(paper.accent.opacity(0.6)))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        let id = this.note_id.clone();
-                        let category = category_for_click.clone();
-                        this.store.update(cx, |store, cx| {
-                            store.set_category(&id, &category, cx);
-                        });
-                    }))
-                    .child(dot(dot_color, 5.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(if selected { SEMIBOLD } else { MEDIUM })
-                            .text_color(if selected { paper.ink } else { paper.muted })
-                            .child(name.clone()),
-                    ),
-            );
-        }
 
         // 布局：按当前窗口宽度排版整篇便签。
         let text = note.body.clone();
@@ -1540,7 +1608,6 @@ impl NoteWindowView {
             .pt(px(10.))
             .pb(px(4.))
             .child(title)
-            .child(chips)
             .child(body)
             .into_any_element()
     }
@@ -1673,19 +1740,103 @@ fn toolbar_button(
     paper: Paper,
     dark: bool,
 ) -> Button {
-    let active_bg = paper.accent.opacity(if dark { 0.26 } else { 0.18 });
-    icon_button(
-        cx,
-        id,
-        icon_name,
-        tooltip,
-        active,
-        paper.accent,
-        active_bg,
-        paper.ink.opacity(0.72),
-    )
+    let button = if active {
+        // 激活状态：实心强调色，与未激活按钮形成明显区分。
+        let icon_fg = if dark { c(0x1F1712) } else { c(0xFFF9F3) };
+        Button::new(id)
+            .primary()
+            .size(px(25.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .icon(icon(icon_name, 19., icon_fg))
+    } else {
+        // 未激活：悬停时铺上明显的墨色/纸色混合底，鼠标变成手型。
+        let idle_fg = paper.ink.opacity(0.78);
+        let hover_bg = paper.ink.opacity(if dark { 0.22 } else { 0.12 });
+        let press_bg = paper.accent.opacity(if dark { 0.38 } else { 0.26 });
+        let variant = ButtonCustomVariant::new(cx)
+            .color(paper.ink.opacity(0.0))
+            .foreground(idle_fg)
+            .hover_foreground(paper.ink)
+            .hover(hover_bg)
+            .active(press_bg);
+        Button::new(id)
+            .custom(variant)
+            .size(px(25.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .icon(icon(icon_name, 19., idle_fg))
+    };
     // 悬停提示里顺带展示对应的快捷键。
-    .tooltip_with_action(SharedString::from(tooltip), action, None)
+    button.tooltip_with_action(SharedString::from(tooltip), action, None)
+}
+
+/// 便签窗口标题栏里的分组按钮：只显示当前便签所属分组，点击打开分组选择浮层。
+#[derive(IntoElement)]
+struct CategoryTrigger {
+    label: SharedString,
+    dot_color: Hsla,
+    paper: Paper,
+    dark: bool,
+    open: bool,
+}
+
+impl Selectable for CategoryTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for CategoryTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let open_bg = self.paper.accent.opacity(if self.dark { 0.30 } else { 0.20 });
+        let hover_bg = self.paper.accent.opacity(if self.dark { 0.30 } else { 0.20 });
+        let idle_bg = self.paper.line.opacity(if self.dark { 0.42 } else { 0.55 });
+        h_flex()
+            .id("note-category-trigger")
+            .flex_shrink_0()
+            .h(px(21.))
+            .px(px(7.))
+            .gap(px(4.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if self.open {
+                self.paper.accent.opacity(0.6)
+            } else {
+                self.paper.line.opacity(0.9)
+            })
+            .bg(if self.open { open_bg } else { idle_bg })
+            .items_center()
+            .cursor_pointer()
+            .hover(move |style| {
+                style
+                    .bg(hover_bg)
+                    .border_color(self.paper.accent.opacity(0.6))
+            })
+            .child(dot(self.dot_color, 5.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(SEMIBOLD)
+                    .text_color(self.paper.ink)
+                    .child(self.label),
+            )
+            .child(icon(IconName::ChevronDown, 11., self.paper.muted))
+    }
 }
 
 // ---------- 窗口创建 ----------

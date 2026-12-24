@@ -8,9 +8,10 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    Selectable, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
@@ -875,11 +876,6 @@ impl NotesApp {
                     ),
             )
             .into_any_element()
-    }
-
-    fn select_font(&mut self, family: Option<String>, cx: &mut Context<Self>) {
-        self.store
-            .update(cx, |store, cx| store.set_font_family(family, cx));
     }
 
     fn upload_font(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2301,36 +2297,117 @@ impl NotesApp {
 
         let current_font_label = match &font_family {
             Some(name) => name.clone(),
-            None => format!("系统默认（{}）", default_ui_font_family()),
+            None => format!("{}（默认）", default_ui_font_family()),
         };
 
-        let font_header_row = h_flex()
-            .w_full()
-            .justify_between()
+        // 字体下拉框的候选项：默认字体、已安装的常见字体、已上传的字体（按族名去重）。
+        let mut font_options: Vec<(String, Option<String>)> = Vec::new();
+        font_options.push((format!("默认字体（{}）", default_ui_font_family()), None));
+        let mut seen_fonts: Vec<String> = vec![default_ui_font_family().to_ascii_lowercase()];
+        for name in &installed {
+            let key = name.to_ascii_lowercase();
+            if !seen_fonts.contains(&key) {
+                seen_fonts.push(key);
+                font_options.push(((*name).to_string(), Some((*name).to_string())));
+            }
+        }
+        for font in &uploaded {
+            let key = font.family.to_ascii_lowercase();
+            if !seen_fonts.contains(&key) {
+                seen_fonts.push(key);
+                font_options.push((
+                    format!("{}（已上传）", font.family),
+                    Some(font.family.clone()),
+                ));
+            }
+        }
+        let store_for_font = self.store.clone();
+        let font_palette = *p;
+        let current_font_value = font_family.clone();
+        let font_popover = Popover::new("font-select-popover")
+            .anchor(Anchor::TopRight)
+            .offset(px(6.))
+            .trigger(FontSelectTrigger {
+                label: current_font_label.clone().into(),
+                p: *p,
+                open: false,
+            })
+            .content(move |_state, _window, cx| {
+                let popover = cx.entity().downgrade();
+                let mut list = v_flex()
+                    .id("font-option-list")
+                    .w(px(220.))
+                    .p(px(4.))
+                    .gap(px(2.))
+                    .max_h(px(300.))
+                    .overflow_y_scroll();
+                for (index, (label, value)) in font_options.iter().enumerate() {
+                    let selected = match (&current_font_value, value) {
+                        (None, None) => true,
+                        (Some(current), Some(candidate)) => {
+                            current.eq_ignore_ascii_case(candidate)
+                        }
+                        _ => false,
+                    };
+                    let store = store_for_font.clone();
+                    let picked = value.clone();
+                    let popover_for_click = popover.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("font-option", index))
+                            .h(px(30.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(7.))
+                            .rounded(px(7.))
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                font_palette.accent_soft
+                            } else {
+                                font_palette.surface.opacity(0.)
+                            })
+                            .hover(move |style| {
+                                style.bg(if selected {
+                                    font_palette.accent_soft
+                                } else {
+                                    font_palette.surface_hover
+                                })
+                            })
+                            .on_click(move |_, window, cx| {
+                                store.update(cx, |store, cx| {
+                                    store.set_font_family(picked.clone(), cx);
+                                });
+                                let _ = popover_for_click
+                                    .update(cx, |state, cx| state.dismiss(window, cx));
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .font_weight(if selected { SEMIBOLD } else { MEDIUM })
+                                    .text_color(if selected {
+                                        font_palette.accent
+                                    } else {
+                                        font_palette.text_soft
+                                    })
+                                    .child(label.clone()),
+                            )
+                            .child(if selected {
+                                icon(IconName::Check, 13., font_palette.accent).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    );
+                }
+                list.into_any_element()
+            });
+
+        let font_controls = h_flex()
+            .gap(px(8.))
             .items_center()
-            .gap(px(16.))
-            .child(
-                v_flex()
-                    .gap(px(3.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(SEMIBOLD)
-                            .text_color(p.text)
-                            .child("字体切换"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(18.))
-                            .text_color(p.muted)
-                            .child(format!(
-                                "当前使用：{current_font_label}。可以从已安装的字体中选择，也可以上传 .ttf / .otf / .ttc 字体文件。"
-                            )),
-                    ),
-            )
+            .flex_shrink_0()
             .child(
                 Button::new("upload-font")
                     .outline()
@@ -2341,68 +2418,23 @@ impl NotesApp {
                     .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
                         this.upload_font(window, cx);
                     })),
-            );
-
-        let mut font_list = v_flex()
-            .id("font-list")
-            .w_full()
-            .mt(px(2.))
-            .gap(px(2.))
-            .child(self.render_font_row(
-                "font-default".to_string(),
-                "系统默认".to_string(),
-                Some(format!("恢复为 {}", default_ui_font_family())),
-                font_family.is_none(),
-                p,
-                None,
-                cx,
-            ));
-
-        if !installed.is_empty() {
-            font_list = font_list.child(font_group_label("系统字体", p));
-            for (index, name) in installed.iter().enumerate() {
-                let selected = font_family
-                    .as_deref()
-                    .map(|current| current.eq_ignore_ascii_case(name))
-                    .unwrap_or(false);
-                font_list = font_list.child(self.render_font_row(
-                    format!("font-installed-{index}"),
-                    (*name).to_string(),
-                    None,
-                    selected,
-                    p,
-                    Some((*name).to_string()),
-                    cx,
-                ));
-            }
-        }
-
-        if !uploaded.is_empty() {
-            font_list = font_list.child(font_group_label("已上传的字体", p));
-            for (index, font) in uploaded.iter().enumerate() {
-                let selected = font_family
-                    .as_deref()
-                    .map(|current| current.eq_ignore_ascii_case(&font.family))
-                    .unwrap_or(false);
-                font_list = font_list.child(self.render_font_row(
-                    format!("font-uploaded-{index}"),
-                    font.family.clone(),
-                    Some(format!("字体文件：{}", font.file_name)),
-                    selected,
-                    p,
-                    Some(font.family.clone()),
-                    cx,
-                ));
-            }
-        }
+            )
+            .child(font_popover);
+        let font_row = setting_row(
+            "字体切换",
+            format!(
+                "当前使用：{current_font_label}。可上传 .ttf / .otf / .ttc 字体文件，或从右侧下拉框切换默认、已安装与已上传的字体。"
+            ),
+            font_controls,
+            p,
+        );
 
         let appearance_card = settings_card(p)
             .child(theme_row)
             .child(settings_divider(p))
             .child(density_row)
             .child(settings_divider(p))
-            .child(font_header_row)
-            .child(font_list);
+            .child(font_row);
 
         // ---- 编辑细节：图片最大高度 ----
         let mut height_row = h_flex().gap(px(6.)).flex_shrink_0();
@@ -2749,75 +2781,82 @@ impl NotesApp {
             .child(scroll)
             .into_any_element()
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_font_row(
-        &self,
-        id: String,
-        title: String,
-        subtitle: Option<String>,
-        selected: bool,
-        p: &Palette,
-        family: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut row = div()
-            .id(SharedString::from(id))
-            .w_full()
-            .min_h(px(40.))
+/// 设置页字体下拉框的触发按钮：显示当前字体，右侧带下拉箭头。
+#[derive(IntoElement)]
+struct FontSelectTrigger {
+    label: SharedString,
+    p: Palette,
+    open: bool,
+}
+
+impl Selectable for FontSelectTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for FontSelectTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.p;
+        h_flex()
+            .id("font-select-trigger")
+            .flex_shrink_0()
+            .h(px(32.))
+            .w(px(188.))
             .px(px(10.))
-            .py(px(6.))
-            .rounded(px(9.))
-            .flex()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if self.open {
+                p.accent.opacity(0.7)
+            } else {
+                p.border_strong
+            })
+            .bg(if self.open {
+                p.accent_soft.opacity(0.6)
+            } else {
+                p.surface
+            })
             .items_center()
             .justify_between()
-            .gap(px(10.))
             .cursor_pointer()
-            .bg(if selected {
-                p.accent_soft
-            } else {
-                p.accent_soft.opacity(0.0)
-            })
             .hover(move |style| {
-                style.bg(if selected {
-                    p.accent_soft
-                } else {
-                    p.surface_hover
-                })
+                style
+                    .bg(p.surface_hover)
+                    .border_color(p.accent.opacity(0.6))
             })
-            .on_click(cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                this.select_font(family.clone(), cx);
-            }))
             .child(
-                v_flex()
-                    .gap(px(1.))
+                div()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(if selected { SEMIBOLD } else { MEDIUM })
-                            .text_color(if selected { p.accent } else { p.text_soft })
-                            .child(title),
-                    ),
-            );
-
-        if let Some(subtitle) = subtitle {
-            row = row.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(p.faint)
-                    .child(subtitle),
-            );
-        }
-
-        row = row.child(if selected {
-            icon(IconName::Check, 15., p.accent).into_any_element()
-        } else {
-            div().into_any_element()
-        });
-
-        row.into_any_element()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .font_weight(MEDIUM)
+                    .text_color(p.text)
+                    .child(self.label),
+            )
+            .child(icon(
+                IconName::ChevronDown,
+                14.,
+                if self.open { p.accent } else { p.muted },
+            ))
     }
 }
 
@@ -2828,18 +2867,6 @@ fn section_label(label: &'static str, p: &Palette, top: f32) -> AnyElement {
         .mb(px(2.))
         .text_size(px(11.5))
         .font_weight(SEMIBOLD)
-        .text_color(p.faint)
-        .child(label)
-        .into_any_element()
-}
-
-fn font_group_label(label: &'static str, p: &Palette) -> AnyElement {
-    div()
-        .px(px(10.))
-        .pt(px(10.))
-        .pb(px(2.))
-        .text_size(px(10.5))
-        .font_weight(MEDIUM)
         .text_color(p.faint)
         .child(label)
         .into_any_element()

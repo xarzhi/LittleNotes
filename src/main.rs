@@ -65,6 +65,8 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // 先注册内置默认字体，后续窗口与组件渲染即可直接使用。
+            fonts::register_default_font(cx);
 
             let store = cx.new(|cx| NotesStore::new(cx, data_path.clone()));
             let dark = store.read(cx).is_dark();

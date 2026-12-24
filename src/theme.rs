@@ -178,18 +178,7 @@ pub fn category_color(name: &str, dark: bool) -> Hsla {
 }
 
 fn default_ui_font() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "Microsoft YaHei UI"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "PingFang SC"
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        "Noto Sans CJK SC"
-    }
+    crate::fonts::default_font_family()
 }
 
 static UI_FONT_FAMILY: OnceLock<RwLock<String>> = OnceLock::new();

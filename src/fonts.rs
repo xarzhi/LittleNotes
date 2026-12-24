@@ -3,9 +3,31 @@
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use gpui_kit::App;
 use serde::{Deserialize, Serialize};
+
+/// 应用内置的默认界面字体：随 exe 一起编译，不依赖用户目录或系统是否安装。
+pub const DEFAULT_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/three-bold-round.ttf");
+
+/// 内置默认字体的字体族名（从字体文件自身解析一次后缓存）。
+pub fn default_font_family() -> &'static str {
+    static FAMILY: OnceLock<String> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| {
+            parse_family_name(DEFAULT_FONT_BYTES)
+                .unwrap_or_else(|| "Three Bold Round".to_string())
+        })
+        .as_str()
+}
+
+/// 启动时把内置默认字体注册到 GPUI 文本系统，保证设置界面字体前它已可用。
+pub fn register_default_font(cx: &mut App) {
+    let _ = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(DEFAULT_FONT_BYTES)]);
+}
 
 /// 用户上传并保存在数据目录里的字体。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,5 +198,14 @@ mod tests {
     #[test]
     fn rejects_garbage_font_data() {
         assert!(parse_family_name(b"not a font").is_none());
+    }
+
+    #[test]
+    fn builtin_font_has_family_and_covers_chinese() {
+        assert!(!default_font_family().is_empty());
+        let face = ttf_parser::Face::parse(DEFAULT_FONT_BYTES, 0).expect("builtin font parses");
+        for ch in "小纸条无标题便签字体设置一二三ABCabc0123".chars() {
+            assert!(face.glyph_index(ch).is_some(), "missing glyph for {ch}");
+        }
     }
 }
