@@ -1315,7 +1315,8 @@ impl NoteWindowView {
         .inset_0();
 
         // 鼠标层：点击定位光标、拖拽或双击选中文字、点复选框切换待办。
-        // 悬停在正文上时显示文本光标（竖线），与标题输入框保持一致。
+        // 悬停在正文上时显示文本光标（竖线），与标题输入框保持一致；
+        // 待办复选框另有顶层热区（见下方 todo_hits），悬停时显示手型指针。
         let mouse_layer = div()
             .id("note-body-hit")
             .absolute()
@@ -1377,6 +1378,8 @@ impl NoteWindowView {
 
         // 图片、图片说明与待办复选框是叠加在画布上的真实元素。
         let mut overlays: Vec<AnyElement> = Vec::new();
+        // 待办复选框的顶层点击热区：带手型指针，放在鼠标层之上。
+        let mut todo_hits: Vec<AnyElement> = Vec::new();
         for row in &layout.rows {
             match &row.kind {
                 RowKind::Image {
@@ -1424,9 +1427,11 @@ impl NoteWindowView {
                 }
                 RowKind::Todo {
                     checked,
+                    line_index,
                     first: true,
                     ..
                 } => {
+                    let line_index = *line_index;
                     let visible = row.height.min(px(editor::LINE_HEIGHT));
                     let top = row.y + (visible - px(17.)) / 2.;
                     overlays.push(
@@ -1443,6 +1448,25 @@ impl NoteWindowView {
                                 17.,
                                 if *checked { paper.accent } else { paper.muted },
                             ))
+                            .into_any_element(),
+                    );
+                    todo_hits.push(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(row.y)
+                            .w(row.indent)
+                            .h(row.height)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.drag_anchor = None;
+                                    this.focus_body(window, cx);
+                                    this.toggle_todo_line(line_index, window, cx);
+                                }),
+                            )
                             .into_any_element(),
                     );
                 }
@@ -1555,6 +1579,10 @@ impl NoteWindowView {
         }
         // 鼠标层放在最上面：点击图片、复选框区域也由它统一定位光标或切换待办。
         container = container.child(mouse_layer);
+        // 待办复选框热区再叠在鼠标层之上，悬停时显示手型指针并直接切换待办。
+        for hit in todo_hits {
+            container = container.child(hit);
+        }
 
         // 水平内边距由外层内容区统一提供（px(16.)），这里不再重复叠加，
         // 否则正文会相对标题多缩进一层，且超出按 viewport 计算的排版宽度被裁切。
