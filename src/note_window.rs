@@ -1404,13 +1404,14 @@ impl NoteWindowView {
                     alt,
                     width,
                     height,
+                    left,
                     missing: false,
                 } => {
                     let path = images::resolve_target(&images_dir, target);
                     overlays.push(
                         div()
                             .absolute()
-                            .left(px(0.))
+                            .left(px(*left))
                             .top(row.y)
                             .w(px(*width))
                             .h(px(*height))
@@ -1428,10 +1429,12 @@ impl NoteWindowView {
                     );
                     if !alt.is_empty() {
                         overlays.push(
-                            div()
+                            h_flex()
                                 .absolute()
-                                .left(px(2.))
+                                .left(px(*left))
                                 .top(row.y + px(*height) + px(3.))
+                                .w(px(*width))
+                                .justify_center()
                                 .text_size(px(11.))
                                 .text_color(paper.muted)
                                 .child(alt.clone())
