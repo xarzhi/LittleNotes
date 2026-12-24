@@ -53,6 +53,23 @@ cargo build --release
 
 > 如果本地已经缓存了依赖，可以加 `--offline` 离线构建：`cargo build --offline`。
 
+### 打包安装程序（setup.exe）
+
+安装程序由 [Inno Setup](https://jrsoftware.org/) 编译 `installer/xiaozhitiao.iss` 生成。需要本机已安装 Inno Setup 6 或 7（脚本会自动在常见安装位置查找 `ISCC.exe`，也可以用环境变量 `ISCC` 指定完整路径）。
+
+```powershell
+# 指定版本号打包：更新 Cargo.toml 的 version → 编译 release → 生成安装程序
+scripts\package.cmd 1.2.0
+
+# 不写版本号则沿用 Cargo.toml 当前版本号
+scripts\package.cmd
+
+# 只重新生成安装程序，不重新编译 exe
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Version 1.2.0 -SkipBuild
+```
+
+产物为 `dist\LittleNotes-Setup-<版本号>.exe`（约 10 MB）。版本号只接受 `x.y.z` 三段式数字（如 `1.2.0`，命令行带 `v` 前缀会自动去掉），同一版本号会同时写入 exe 的「关于」页与安装程序的版本信息、文件属性。默认按当前用户安装到 `%LOCALAPPDATA%\Programs\小纸条`（无需管理员权限），创建开始菜单快捷方式与可选的桌面快捷方式，并在「应用和功能」中注册卸载项（安装目录下的 `unins000.exe` 可静默卸载，默认保留用户数据目录 `%APPDATA%\Qingjian` 中的便签数据）。
+
 ### 指定数据目录
 
 默认数据目录：
@@ -135,6 +152,11 @@ cargo test --offline
 
 ```
 build.rs          Windows 下把应用图标（assets/icon.ico）以资源 ID 1 嵌入 exe
+installer/
+└── xiaozhitiao.iss  Inno Setup 安装程序脚本（按版本号接收 /DAppVersion，输出到 dist/）
+scripts/
+├── package.ps1    打包脚本：更新版本号、cargo build --release、调用 ISCC 生成 setup.exe、输出 SHA256
+└── package.cmd    命令行入口：scripts\package.cmd <版本号>
 assets/
 ├── app.rc        图标资源脚本
 ├── logo.png      应用 Logo 母版：1024×1024、透明圆角

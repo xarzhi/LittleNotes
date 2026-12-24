@@ -1,6 +1,8 @@
 /target
+/dist
 /.dev-data
 /.dev-test*
 /.workbuddy/
+/tools/
 *.log
 *.miora
