@@ -223,6 +223,7 @@ fn hint_cell() -> &'static RwLock<String> {
 }
 
 /// 当前实际生效的快捷键提示文案，用于界面展示。
+#[allow(dead_code)]
 pub fn shortcut_hint() -> String {
     hint_cell()
         .read()

@@ -585,6 +585,60 @@ pub fn apply_image(value: &str, range: Range<usize>, alt: &str, file_name: &str)
     }
 }
 
+/// 在列表 / 待办 / 引用行按回车之后，为新的一行自动补上同类块级前缀。
+///
+/// `cursor` 是输入引擎刚插入换行后的光标位置（位于新行行首，字节偏移）。
+/// - 有序列表：序号 + 1（`1. ` → `2. `）；
+/// - 无序列表 / 复选框 / 引用：补上同样的前缀（新的复选框总是未勾选）；
+/// - 当前项只有前缀、没有内容时再回车：退出该块（去掉前缀和刚才的换行）。
+///
+/// 返回新的全文与光标位置；当前行不是这些块级元素时返回 `None`。
+pub fn continue_block_on_newline(value: &str, cursor: usize) -> Option<Edit> {
+    let cursor = cursor.min(value.len());
+    if cursor == 0 || !value.is_char_boundary(cursor) {
+        return None;
+    }
+    if value.as_bytes().get(cursor - 1) != Some(&b'\n') {
+        return None;
+    }
+    let line_start = value[..cursor - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line = &value[line_start..cursor - 1];
+
+    let (next_prefix, rest): (String, &str) = if let Some((_, rest)) = parse_todo_line(line) {
+        (TODO_OPEN.to_string(), rest)
+    } else if let Some(rest) = line.strip_prefix(BULLET) {
+        (BULLET.to_string(), rest)
+    } else if let Some(prefix_len) = ordered_prefix_len(line) {
+        let number = line[..prefix_len - 2].parse::<u64>().unwrap_or(1);
+        (format!("{}. ", number.saturating_add(1)), &line[prefix_len..])
+    } else if let Some(rest) = line.strip_prefix(QUOTE) {
+        (QUOTE.to_string(), rest)
+    } else {
+        return None;
+    };
+
+    if rest.trim().is_empty() {
+        // 空列表项 / 空引用再回车：退出该块，去掉前缀和刚才多出来的换行。
+        let mut new_value = String::with_capacity(value.len());
+        new_value.push_str(&value[..line_start]);
+        new_value.push_str(&value[cursor..]);
+        return Some(Edit {
+            value: new_value,
+            selection: line_start..line_start,
+        });
+    }
+
+    let mut new_value = String::with_capacity(value.len() + next_prefix.len());
+    new_value.push_str(&value[..cursor]);
+    new_value.push_str(&next_prefix);
+    new_value.push_str(&value[cursor..]);
+    let caret = cursor + next_prefix.len();
+    Some(Edit {
+        value: new_value,
+        selection: caret..caret,
+    })
+}
+
 /// 切换指定行上的待办复选框状态。
 pub fn toggle_todo_at_line(value: &str, line_index: usize) -> Option<String> {
     let lines: Vec<&str> = value.split('\n').collect();
@@ -1035,6 +1089,63 @@ mod tests {
         let toggled_back = toggle_todo_at_line(&toggled, 2).unwrap();
         assert_eq!(toggled_back, "标题\n☑ 买牛奶\n☐ 写周报");
         assert!(toggle_todo_at_line(value, 0).is_none());
+    }
+
+    #[test]
+    fn newline_continues_lists_checkboxes_and_quotes() {
+        // 无序列表。
+        let source = "• 第一项\n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "• 第一项\n• ");
+        assert_eq!(edit.selection, edit.value.len()..edit.value.len());
+
+        // 有序列表序号 + 1。
+        let edit = continue_block_on_newline("1. 第一项\n", "1. 第一项\n".len()).unwrap();
+        assert_eq!(edit.value, "1. 第一项\n2. ");
+        let edit = continue_block_on_newline("9. 第九项\n", "9. 第九项\n".len()).unwrap();
+        assert_eq!(edit.value, "9. 第九项\n10. ");
+
+        // 复选框：新项总是未勾选。
+        let source = "☑ 已完成\n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "☑ 已完成\n☐ ");
+
+        // 引用。
+        let source = "> 引用内容\n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "> 引用内容\n> ");
+
+        // 在行中间回车：后半段成为新项的内容。
+        let cursor = "• 第一项\n".len();
+        let edit = continue_block_on_newline("• 第一项\n第二段", cursor).unwrap();
+        assert_eq!(edit.value, "• 第一项\n• 第二段");
+        assert_eq!(edit.selection, "• 第一项\n• ".len().."• 第一项\n• ".len());
+
+        // 普通行不处理。
+        let source = "普通文字\n";
+        assert!(continue_block_on_newline(source, source.len()).is_none());
+        let source = "• 没有换行";
+        assert!(continue_block_on_newline(source, source.len()).is_none());
+    }
+
+    #[test]
+    fn newline_on_empty_item_exits_block() {
+        let source = "• 第一项\n• \n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "• 第一项\n");
+        assert_eq!(edit.selection, edit.value.len()..edit.value.len());
+
+        let source = "1. 项\n2. \n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "1. 项\n");
+
+        let source = "> 引用\n> \n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "> 引用\n");
+
+        let source = "☐ 任务\n☐ \n";
+        let edit = continue_block_on_newline(source, source.len()).unwrap();
+        assert_eq!(edit.value, "☐ 任务\n");
     }
 
     #[test]

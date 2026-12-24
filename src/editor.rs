@@ -523,6 +523,8 @@ pub fn build_layout(
             kind = RowKind::Quote;
             indent = px(QUOTE_INDENT);
             base_italic = true;
+            // 引用文字统一用灰色，与正文形成区分。
+            base_color = colors.muted;
         }
 
         if line.is_empty() {
@@ -647,6 +649,27 @@ pub fn build_layout(
     }
 }
 
+/// 引用竖线在单行内的绘制范围：返回 `(相对内容区顶部的 y, 高度)`。
+///
+/// 上下相邻的引用行属于同一个引用块，竖线在行与行之间不留空隙，连成一条
+/// 完整的竖线；整块只在首行顶部、末行底部各留 2px。
+fn quote_bar_bounds(rows: &[Row], index: usize) -> Option<(Pixels, Pixels)> {
+    let row = rows.get(index)?;
+    if !matches!(row.kind, RowKind::Quote) {
+        return None;
+    }
+    let joined_top = index
+        .checked_sub(1)
+        .and_then(|prev| rows.get(prev))
+        .is_some_and(|prev| matches!(prev.kind, RowKind::Quote) && prev.y + prev.height == row.y);
+    let joined_bottom = rows.get(index + 1).is_some_and(|next| {
+        matches!(next.kind, RowKind::Quote) && row.y + row.height == next.y
+    });
+    let top = row.y + if joined_top { px(0.) } else { px(2.) };
+    let bottom = row.y + row.height - if joined_bottom { px(0.) } else { px(2.) };
+    Some((top, (bottom - top).max(px(8.))))
+}
+
 pub struct PaintState<'a> {
     pub colors: &'a LayoutColors,
     pub selection: Option<Range<usize>>,
@@ -665,14 +688,28 @@ pub fn paint_layout(
     let origin = bounds.origin;
     let colors = state.colors;
 
-    // 引用竖线。
-    for row in &layout.rows {
-        if matches!(row.kind, RowKind::Quote) {
+    // 引用竖线：同一引用块内相邻行首尾相接，整块只留顶部与底部 2px 圆角余量。
+    for index in 0..layout.rows.len() {
+        if let Some((top, height)) = quote_bar_bounds(&layout.rows, index) {
             let bar = Bounds::new(
-                point(origin.x + px(1.), origin.y + row.y + px(2.)),
-                size(px(3.), (row.height - px(4.)).max(px(8.))),
+                point(origin.x + px(1.), origin.y + top),
+                size(px(3.), height),
             );
             window.paint_quad(fill(bar, colors.accent.opacity(0.55)));
+        }
+    }
+
+    // 行内文字背景（字体背景色）：必须单独绘制，GPUI 的 `paint` 只画字形与装饰线。
+    for row in &layout.rows {
+        if let Some(line) = &row.shaped {
+            let _ = line.paint_background(
+                point(origin.x + row.indent, origin.y + row.y),
+                row.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     }
 
@@ -740,7 +777,49 @@ pub fn paint_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::fit_image;
+    // 注意：不要 `use super::*`，否则会把 `gpui_kit::*` 里的测试宏也带进来，遮蔽内建的 `#[test]`。
+    use super::{fit_image, quote_bar_bounds, Row, RowKind, LINE_HEIGHT};
+    use gpui_kit::px;
+
+    fn row(y: f32, height: f32, kind: RowKind) -> Row {
+        Row {
+            y: px(y),
+            height: px(height),
+            kind,
+            indent: px(0.),
+            range: 0..0,
+            shaped: None,
+            line_height: px(LINE_HEIGHT),
+        }
+    }
+
+    #[test]
+    fn quote_bars_connect_within_a_block_and_break_between_blocks() {
+        let quote = |y: f32, h: f32| row(y, h, RowKind::Quote);
+        let text = |y: f32, h: f32| row(y, h, RowKind::Text);
+
+        // 两行连续引用：首行从 2px 起画到行尾，末行从行首画到底部 2px 处。
+        let rows = vec![quote(0., 25.), quote(25., 25.)];
+        let (top, h) = quote_bar_bounds(&rows, 0).unwrap();
+        assert_eq!((top, h), (px(2.), px(23.)));
+        let (top2, h2) = quote_bar_bounds(&rows, 1).unwrap();
+        assert_eq!((top2, h2), (px(25.), px(23.)));
+        // 两段首尾相接（2+23 = 25，25+23 = 48），中间没有空隙。
+        assert_eq!(top + h, top2);
+        assert_eq!(top2 + h2, px(48.));
+
+        // 单行引用保持上下各 2px 余量。
+        let rows = vec![text(0., 25.), quote(25., 25.), text(50., 25.)];
+        let (top, h) = quote_bar_bounds(&rows, 1).unwrap();
+        assert_eq!((top, h), (px(27.), px(21.)));
+        assert!(quote_bar_bounds(&rows, 0).is_none());
+        assert!(quote_bar_bounds(&rows, 2).is_none());
+
+        // 被普通行分隔的两段引用各自独立。
+        let rows = vec![quote(0., 25.), text(25., 25.), quote(50., 25.)];
+        assert_eq!(quote_bar_bounds(&rows, 0).unwrap(), (px(2.), px(21.)));
+        assert_eq!(quote_bar_bounds(&rows, 2).unwrap(), (px(52.), px(21.)));
+    }
 
     #[test]
     fn images_fill_width_center_and_grow_with_the_window() {

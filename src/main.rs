@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! 小纸条 — 使用 GPUI Kit 构建的桌面便签应用。
 
 mod app;

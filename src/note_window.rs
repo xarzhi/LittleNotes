@@ -7,6 +7,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
@@ -32,7 +33,7 @@ use crate::store::{NotesStore, UNCATEGORIZED};
 use crate::theme::{
     MEDIUM, Paper, Palette, SEMIBOLD, category_color, c, palette, paper, ui_font_family,
 };
-use crate::ui::{dot, icon, icon_button, logo_mark};
+use crate::ui::{dot, icon, logo_mark};
 
 /// 便签窗口的默认尺寸。
 pub const NOTE_WINDOW_WIDTH: f32 = 400.;
@@ -99,21 +100,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
-const TEXT_COLORS: [u32; 10] = [
-    0x2B2622, 0xD9534F, 0xE07B39, 0xC79A1E, 0x2E9B6B, 0x1F9C9C, 0x3B7DD8, 0x8558D6, 0xD45A8C,
-    0x8A8175,
-];
-
-const BACKGROUND_COLORS: [u32; 8] = [
-    0xFFF3B0, 0xFFE0C2, 0xFFD6E0, 0xE6DDFB, 0xD6E9FB, 0xD5F2E0, 0xF3E3C3, 0xE9E5DF,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
     None,
     Link,
-    TextColor,
-    BackgroundColor,
 }
 
 pub struct NoteWindowView {
@@ -124,6 +114,9 @@ pub struct NoteWindowView {
     body_input: Entity<TextareaState>,
     link_text_input: Entity<InputState>,
     link_url_input: Entity<InputState>,
+    /// 字体颜色 / 字体背景颜色的取色器（GPUI Kit 的 ColorPicker 组件状态）。
+    text_color_picker: Entity<ColorPickerState>,
+    background_color_picker: Entity<ColorPickerState>,
     panel: Panel,
     always_on_top: bool,
     /// 最近一帧的排版结果，鼠标事件据此做命中测试。
@@ -174,6 +167,10 @@ impl NoteWindowView {
 
         let link_text_input = cx.new(|cx| InputState::new(window, cx).placeholder("显示文字"));
         let link_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("链接地址，如 gpui.rs"));
+        let text_color_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(c(0x2B2622)));
+        let background_color_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(c(0xFFF3B0)));
 
         let title_sub = cx.subscribe_in(
             &title_input,
@@ -194,10 +191,25 @@ impl NoteWindowView {
         let body_sub = cx.subscribe_in(
             &body_input,
             window,
-            |this: &mut Self, input, event: &InputEvent, _window, cx| match event {
+            |this: &mut Self, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let new_text = input.read(cx).value().to_string();
                     this.sync_body_text(new_text, cx);
+                }
+                InputEvent::PressEnter { secondary, .. } => {
+                    // 回车后输入引擎已经在光标处插入了换行；若上一行是列表 / 待办 / 引用，
+                    // 自动为新行补上同类前缀（有序列表序号 +1，空项再回车则退出该块）。
+                    if !*secondary {
+                        let value = input.read(cx).value().to_string();
+                        let selection = input.read(cx).selected_range();
+                        if selection.is_empty() {
+                            if let Some(edit) =
+                                richtext::continue_block_on_newline(&value, selection.start)
+                            {
+                                this.replace_text(edit.value, edit.selection, window, cx);
+                            }
+                        }
+                    }
                 }
                 InputEvent::Focus => {
                     this.body_focused = true;
@@ -208,7 +220,6 @@ impl NoteWindowView {
                     this.caret_visible = true;
                     cx.notify();
                 }
-                _ => {}
             },
         );
 
@@ -232,6 +243,29 @@ impl NoteWindowView {
             this.sync_from_store(window, cx);
             cx.notify();
         });
+
+        // 取色器选中 / 拖动颜色：把颜色套用到正文选区（没有选区时插入占位文字再上色）。
+        let text_color_sub = cx.subscribe_in(
+            &text_color_picker,
+            window,
+            |this: &mut Self, _state, event: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    this.apply_picked_color(ColorKind::Text, hsla_to_hex(*color), window, cx);
+                }
+            },
+        );
+        let background_color_sub = cx.subscribe_in(
+            &background_color_picker,
+            window,
+            |this: &mut Self, _state, event: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    this.apply_picked_color(ColorKind::Background, hsla_to_hex(*color), window, cx);
+                }
+            },
+        );
+        let text_color_observe = cx.observe(&text_color_picker, |_this, _state, cx| cx.notify());
+        let background_color_observe =
+            cx.observe(&background_color_picker, |_this, _state, cx| cx.notify());
 
         // 窗口移动或缩放：记录新边界，停顿后写入该便签的记录，下次打开时恢复。
         let bounds_sub = cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
@@ -289,6 +323,8 @@ impl NoteWindowView {
             body_input,
             link_text_input,
             link_url_input,
+            text_color_picker,
+            background_color_picker,
             panel: Panel::None,
             always_on_top: false,
             layout: Rc::new(EditorLayout::empty()),
@@ -308,6 +344,10 @@ impl NoteWindowView {
                 body_observe,
                 link_url_sub,
                 store_sub,
+                text_color_sub,
+                background_color_sub,
+                text_color_observe,
+                background_color_observe,
                 bounds_sub,
                 release_sub,
             ],
@@ -519,12 +559,14 @@ impl NoteWindowView {
         }
     }
 
-    fn apply_color_choice(&mut self, kind: ColorKind, hex: u32, window: &mut Window, cx: &mut Context<Self>) {
+    /// 把取色器选中的颜色套用到正文选区。
+    ///
+    /// 没有选区时先插入一段占位文字并选中它，用户直接打字即可替换（颜色保留）。
+    fn apply_picked_color(&mut self, kind: ColorKind, hex: u32, window: &mut Window, cx: &mut Context<Self>) {
         let (text, sel) = {
             let state = self.body_input.read(cx);
             (state.value().to_string(), state.selected_range())
         };
-        self.panel = Panel::None;
         if sel.is_empty() {
             let placeholder = match kind {
                 ColorKind::Text => "彩色文字",
@@ -632,7 +674,9 @@ impl NoteWindowView {
         if !self.body_focused(window, cx) {
             return;
         }
-        self.toggle_color_panel(Panel::TextColor, cx);
+        let picker = self.text_color_picker.clone();
+        let open = picker.read(cx).is_open();
+        picker.update(cx, |state, cx| state.set_open(!open, cx));
     }
 
     fn on_toggle_highlight(
@@ -644,16 +688,13 @@ impl NoteWindowView {
         if !self.body_focused(window, cx) {
             return;
         }
-        self.toggle_color_panel(Panel::BackgroundColor, cx);
+        let picker = self.background_color_picker.clone();
+        let open = picker.read(cx).is_open();
+        picker.update(cx, |state, cx| state.set_open(!open, cx));
     }
 
     fn on_insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_image(window, cx);
-    }
-
-    fn toggle_color_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        self.panel = if self.panel == panel { Panel::None } else { panel };
-        cx.notify();
     }
 
     fn open_link_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -949,6 +990,7 @@ impl NoteWindowView {
             .child(
                 div()
                     .text_xs()
+                    .line_height(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(paper.ink.opacity(0.86))
                     .child("小纸条"),
@@ -963,32 +1005,24 @@ impl NoteWindowView {
                 window.start_window_move();
             });
 
-        let active_bg = paper.accent.opacity(if p.is_dark { 0.26 } else { 0.18 });
-        let pin = icon_button(
+        let pin = header_button(
             cx,
             "note-window-pin",
             IconName::Pin,
             if on_top { "取消窗口置顶" } else { "置顶窗口" },
             on_top,
-            paper.accent,
-            active_bg,
-            paper.muted,
+            paper,
+            dark,
         )
         .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_always_on_top(window, cx);
         }));
 
-        let close = icon_button(
-            cx,
-            "note-window-close",
-            IconName::X,
-            "关闭便签",
-            false,
-            paper.accent,
-            paper.line,
-            paper.muted,
-        )
-        .on_click(|_, window, _| window.remove_window());
+        let minimize = header_button(cx, "note-window-minimize", IconName::Minus, "最小化", false, paper, dark)
+            .on_click(|_, window, _| window.minimize_window());
+
+        let close = header_button(cx, "note-window-close", IconName::X, "关闭便签", false, paper, dark)
+            .on_click(|_, window, _| window.remove_window());
 
         h_flex()
             .h(px(38.))
@@ -1003,8 +1037,10 @@ impl NoteWindowView {
             .child(
                 h_flex()
                     .pr(px(6.))
-                    .gap(px(1.))
+                    .gap(px(2.))
+                    .items_center()
                     .child(pin)
+                    .child(minimize)
                     .child(close),
             )
             .into_any_element()
@@ -1089,36 +1125,26 @@ impl NoteWindowView {
                     this.open_link_panel(window, cx);
                 })),
             )
-            .child(
-                toolbar_button(
-                    cx,
-                    "rt-color",
-                    IconName::Baseline,
-                    "字体颜色",
-                    &ToggleTextColor,
-                    self.panel == Panel::TextColor,
-                    paper,
-                    dark,
-                )
-                .on_click(cx.listener(|this, _, _window, cx| {
-                    this.toggle_color_panel(Panel::TextColor, cx);
-                })),
-            )
-            .child(
-                toolbar_button(
-                    cx,
-                    "rt-bg",
-                    IconName::Highlighter,
-                    "字体背景颜色",
-                    &ToggleHighlight,
-                    self.panel == Panel::BackgroundColor,
-                    paper,
-                    dark,
-                )
-                .on_click(cx.listener(|this, _, _window, cx| {
-                    this.toggle_color_panel(Panel::BackgroundColor, cx);
-                })),
-            )
+            .child(color_picker_trigger(
+                cx,
+                "rt-color",
+                &self.text_color_picker,
+                IconName::Baseline,
+                "字体颜色",
+                &ToggleTextColor,
+                paper,
+                dark,
+            ))
+            .child(color_picker_trigger(
+                cx,
+                "rt-bg",
+                &self.background_color_picker,
+                IconName::Highlighter,
+                "字体背景颜色",
+                &ToggleHighlight,
+                paper,
+                dark,
+            ))
             .child(
                 toolbar_button(
                     cx,
@@ -1135,52 +1161,6 @@ impl NoteWindowView {
                 })),
             )
             .child(div().flex_1())
-            .into_any_element()
-    }
-
-    fn render_color_panel(&self, paper: Paper, cx: &mut Context<Self>) -> AnyElement {
-        let (kind, label, colors): (ColorKind, &'static str, &'static [u32]) = match self.panel {
-            Panel::BackgroundColor => (ColorKind::Background, "背景颜色", &BACKGROUND_COLORS),
-            _ => (ColorKind::Text, "文字颜色", &TEXT_COLORS),
-        };
-        let mut swatches = h_flex().gap(px(4.)).items_center();
-        for (index, hex) in colors.iter().enumerate() {
-            let hex = *hex;
-            swatches = swatches.child(
-                div()
-                    .id(("rt-swatch", index))
-                    .size(px(22.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(paper.line.opacity(0.8)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_color_choice(kind, hex, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(15.))
-                            .rounded(px(5.))
-                            .bg(c(hex))
-                            .border_1()
-                            .border_color(c(0x000000).opacity(0.14)),
-                    ),
-            );
-        }
-        h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .h(px(40.))
-            .px(px(12.))
-            .gap(px(8.))
-            .items_center()
-            .bg(paper.line.opacity(0.32))
-            .border_b_1()
-            .border_color(paper.line.opacity(0.6))
-            .child(div().text_xs().text_color(paper.muted).child(label))
-            .child(swatches)
             .into_any_element()
     }
 
@@ -1733,6 +1713,105 @@ fn word_range(text: &str, index: usize) -> Range<usize> {
     start..end
 }
 
+/// 便签窗口标题栏右侧的窗口按钮（置顶 / 最小化 / 关闭）。
+///
+/// 显式指定悬停与激活底色、手型光标：未激活时悬停铺明显的墨色浅底，
+/// 已激活（置顶）时使用强调色浅底 + 强调色图标。
+fn header_button(
+    cx: &App,
+    id: &'static str,
+    icon_name: IconName,
+    tooltip: &'static str,
+    active: bool,
+    paper: Paper,
+    dark: bool,
+) -> Button {
+    let idle_fg = paper.ink.opacity(0.72);
+    let hover_bg = paper.ink.opacity(if dark { 0.22 } else { 0.12 });
+    let press_bg = paper.accent.opacity(if dark { 0.38 } else { 0.26 });
+    let tip = SharedString::from(tooltip);
+    if active {
+        let active_bg = paper.accent.opacity(if dark { 0.28 } else { 0.18 });
+        let active_hover = paper.accent.opacity(if dark { 0.36 } else { 0.26 });
+        let variant = ButtonCustomVariant::new(cx)
+            .color(active_bg)
+            .foreground(paper.accent)
+            .hover(active_hover)
+            .active(press_bg);
+        Button::new(id)
+            .custom(variant)
+            .size(px(24.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .tooltip(tip)
+            .icon(icon(icon_name, 15., paper.accent))
+    } else {
+        let variant = ButtonCustomVariant::new(cx)
+            .color(paper.ink.opacity(0.0))
+            .foreground(idle_fg)
+            .hover_foreground(paper.ink)
+            .hover(hover_bg)
+            .active(press_bg);
+        Button::new(id)
+            .custom(variant)
+            .size(px(24.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .tooltip(tip)
+            .icon(icon(icon_name, 15., idle_fg))
+    }
+}
+
+/// 把取色器给出的颜色转换成样式区间里保存的 `0xRRGGBB`（忽略透明度）。
+fn hsla_to_hex(color: Hsla) -> u32 {
+    let rgba: Rgba = color.into();
+    let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
+    (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
+}
+
+/// 工具栏里的字体颜色 / 背景颜色按钮。
+///
+/// 按钮本身沿用工具栏统一的 25px 样式、悬停底色、手型光标与快捷键提示；
+/// 点击后由 GPUI Kit 的 `ColorPicker` 组件在按钮下方弹出调色面板。
+#[allow(clippy::too_many_arguments)]
+fn color_picker_trigger(
+    cx: &App,
+    id: &'static str,
+    state: &Entity<ColorPickerState>,
+    icon_name: IconName,
+    tooltip: &'static str,
+    action: &dyn Action,
+    paper: Paper,
+    dark: bool,
+) -> impl IntoElement + use<> {
+    let open = state.read(cx).is_open();
+    let state_for_click = state.clone();
+    div()
+        .relative()
+        .w(px(25.))
+        .h(px(25.))
+        .child(
+            // 不可见的 1×1 触发器：只用于让 ColorPicker 的弹层锚定在按钮下方。
+            ColorPicker::new(state)
+                .icon(icon(icon_name, 1., paper.ink.opacity(0.0)))
+                .anchor(Anchor::TopLeft)
+                .absolute()
+                .left(px(12.))
+                .top(px(25.))
+                .size(px(1.)),
+        )
+        .child(
+            toolbar_button(cx, id, icon_name, tooltip, action, open, paper, dark).on_click(
+                move |_, _window, cx| {
+                    state_for_click.update(cx, |state, cx| {
+                        let next = !state.is_open();
+                        state.set_open(next, cx);
+                    });
+                },
+            ),
+        )
+}
+
 fn toolbar_button(
     cx: &App,
     id: &'static str,
@@ -1812,7 +1891,7 @@ impl RenderOnce for CategoryTrigger {
         h_flex()
             .id("note-category-trigger")
             .flex_shrink_0()
-            .h(px(21.))
+            .h(px(22.))
             .px(px(7.))
             .gap(px(4.))
             .rounded(px(5.))
@@ -1833,7 +1912,8 @@ impl RenderOnce for CategoryTrigger {
             .child(dot(self.dot_color, 5.))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
                     .font_weight(SEMIBOLD)
                     .text_color(self.paper.ink)
                     .child(self.label),
@@ -2014,7 +2094,6 @@ impl Render for NoteWindowView {
 
                 let panels: AnyElement = match self.panel {
                     Panel::Link => self.render_link_panel(paper, cx),
-                    Panel::TextColor | Panel::BackgroundColor => self.render_color_panel(paper, cx),
                     Panel::None => div().into_any_element(),
                 };
 

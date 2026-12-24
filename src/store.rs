@@ -282,7 +282,11 @@ fn bootstrap(data_dir: &Path, now: DateTime<Local>) -> Bootstrap {
     }
 }
 
-/// 小纸条的数据目录。可用 `QINGJIAN_DATA_DIR` 环境变量覆盖，便于测试与便携使用。
+/// 小纸条的数据目录。
+///
+/// - 可用 `QINGJIAN_DATA_DIR` 环境变量覆盖，便于测试与便携使用；
+/// - 开发（debug）构建使用 `QingjianDev`，正式（release）构建使用 `Qingjian`，
+///   避免开发测试数据与安装后的正式数据混在一起。
 pub fn data_dir() -> PathBuf {
     if let Ok(dir) = env::var("QINGJIAN_DATA_DIR") {
         if !dir.trim().is_empty() {
@@ -290,11 +294,13 @@ pub fn data_dir() -> PathBuf {
         }
     }
 
+    let folder = if cfg!(debug_assertions) { "QingjianDev" } else { "Qingjian" };
+
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                return PathBuf::from(appdata).join("Qingjian");
+                return PathBuf::from(appdata).join(folder);
             }
         }
     }
@@ -305,23 +311,23 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
-                .join("Qingjian");
+                .join(folder);
         }
     }
 
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("qingjian");
+            return PathBuf::from(xdg).join(folder.to_lowercase());
         }
     }
     if let Ok(home) = env::var("HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
-            .join("qingjian");
+            .join(folder.to_lowercase());
     }
 
-    PathBuf::from(".qingjian")
+    PathBuf::from(format!(".{}", folder.to_lowercase()))
 }
 
 pub struct NotesStore {

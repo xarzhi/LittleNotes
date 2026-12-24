@@ -17,6 +17,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::*;
 
+use std::time::Duration;
+
 use chrono::Local;
 
 use crate::backup;
@@ -36,18 +38,6 @@ use crate::ui::{dot, icon, icon_button, logo_mark, note_illustration};
 use crate::{FocusSearch, NewNote, ToggleTheme};
 
 const SIDEBAR_WIDTH: f32 = 228.;
-
-/// 标题栏右侧的快捷键提示（会随全局热键注册结果动态变化）。
-fn shortcut_hint() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        "⌘N 新建  ·  ⌘F 搜索".to_string()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::hotkeys::shortcut_hint()
-    }
-}
 
 /// 设置页里优先展示的常见中文字体（只显示系统里实际安装了的）。
 const CURATED_FONTS: [&str; 16] = [
@@ -83,6 +73,8 @@ pub struct NotesApp {
     sort: SortOrder,
     page: MainPage,
     adding_category: bool,
+    /// 鼠标当前悬停的分类行（索引）：数字与删除按钮据此渐隐渐显。
+    hovered_category: Option<usize>,
     /// 设置页里正在等待用户按键录入的全局快捷键动作。
     hotkey_capture: Option<HotkeyAction>,
     focus_handle: FocusHandle,
@@ -157,6 +149,7 @@ impl NotesApp {
             sort: SortOrder::UpdatedDesc,
             page: MainPage::Notes,
             adding_category: false,
+            hovered_category: None,
             hotkey_capture: None,
             focus_handle,
             _subscriptions: vec![search_sub, category_sub, store_sub],
@@ -390,6 +383,7 @@ impl NotesApp {
             .store
             .update(cx, |store, cx| store.remove_category(name, cx));
         if removed {
+            self.hovered_category = None;
             if self.filter == Filter::Category(name.to_string()) {
                 self.filter = Filter::All;
             }
@@ -931,28 +925,9 @@ impl NotesApp {
         &self,
         p: &Palette,
         scale_factor: f32,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let save_failed = self.store.read(cx).save_failed();
-        let status_color = if save_failed { p.danger } else { p.success };
-        let status_text = if save_failed {
-            "保存失败，请检查磁盘权限"
-        } else {
-            "已自动保存到本地"
-        };
-
-        let status = h_flex()
-            .id("save-status")
-            .items_center()
-            .gap(px(6.))
-            .child(dot(status_color, 6.))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(if save_failed { p.danger } else { p.muted })
-                    .child(status_text),
-            );
-
+        // 标题栏只保留左侧品牌标识与标语，右侧不再显示保存状态与快捷键提示。
         TitleBar::new()
             .h(px(40.))
             .bg(p.titlebar)
@@ -962,7 +937,6 @@ impl NotesApp {
                 h_flex()
                     .w_full()
                     .items_center()
-                    .justify_between()
                     .child(
                         h_flex()
                             .items_center()
@@ -981,18 +955,6 @@ impl NotesApp {
                                     .text_size(px(11.5))
                                     .text_color(p.muted)
                                     .child("把灵感，贴在桌面上"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(16.))
-                            .child(status)
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.faint)
-                                    .child(shortcut_hint()),
                             ),
                     ),
             )
@@ -1158,6 +1120,7 @@ impl NotesApp {
         for (index, name) in categories.iter().enumerate() {
             let filter = Filter::Category(name.clone());
             let selected = self.page == MainPage::Notes && self.filter == filter;
+            let hovered = self.hovered_category == Some(index);
             let color = category_color(name, p.is_dark);
             let name_for_click = name.clone();
             let name_for_delete = name.clone();
@@ -1191,34 +1154,72 @@ impl NotesApp {
                                 .text_color(if selected { p.accent } else { p.text_soft })
                                 .child(name.clone()),
                         ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .text_color(if selected {
-                            p.accent.opacity(0.85)
-                        } else {
-                            p.faint
-                        })
-                        .child(category_counts[index].to_string()),
+                );
+
+            // 右侧固定宽度槽位：默认只显示数字；鼠标悬停该行时数字渐隐、× 渐显。
+            let count_text = category_counts[index].to_string();
+            let count_color = if selected {
+                p.accent.opacity(0.85)
+            } else {
+                p.faint
+            };
+            let fade = || {
+                Animation::new(Duration::from_millis(160))
+                    .with_easing(|t: f32| 1. - (1. - t) * (1. - t))
+            };
+            let count_anim = div()
+                .text_size(px(11.))
+                .text_color(count_color)
+                .child(count_text)
+                .with_animation(
+                    SharedString::from(format!("nav-category-count-{index}-{}", hovered as u8)),
+                    fade(),
+                    move |el, delta| el.opacity(if hovered { 1. - delta } else { delta }),
                 );
 
             let delete = div()
                 .id(("nav-category-del", index))
                 .size(px(20.))
-                .mr(px(4.))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_shrink_0()
                 .cursor_pointer()
                 .hover(move |style| style.bg(p.danger_soft))
                 .on_click(cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
                     this.remove_category(&name_for_delete, window, cx);
                 }))
-                .child(icon(IconName::X, 11., p.faint));
+                .child(icon(IconName::X, 11., p.muted))
+                .with_animation(
+                    SharedString::from(format!("nav-category-del-{index}-{}", hovered as u8)),
+                    fade(),
+                    move |el, delta| el.opacity(if hovered { delta } else { 1. - delta }),
+                );
+
+            let count_slot = div()
+                .relative()
+                .w(px(24.))
+                .h(px(22.))
+                .mr(px(2.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(count_anim),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(delete),
+                );
 
             let row = h_flex()
                 .id(("nav-category-row", index))
@@ -1238,8 +1239,19 @@ impl NotesApp {
                         p.sidebar_hover
                     })
                 })
+                .on_hover(cx.listener(move |this: &mut Self, is_hovered: &bool, _window, cx| {
+                    if *is_hovered {
+                        if this.hovered_category != Some(index) {
+                            this.hovered_category = Some(index);
+                            cx.notify();
+                        }
+                    } else if this.hovered_category == Some(index) {
+                        this.hovered_category = None;
+                        cx.notify();
+                    }
+                }))
                 .child(select_area)
-                .child(delete);
+                .child(count_slot);
 
             categories_col = categories_col.child(row);
         }
