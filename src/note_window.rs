@@ -1,4 +1,4 @@
-//! 独立便签窗口：每张便签都有自己的可调整大小的窗口、随机纸色（顶栏颜色按钮可循环切换）、所见即所得的
+//! 独立便签窗口：每张便签都有自己的可调整大小的窗口、随机纸色（顶栏颜色按钮弹出八色下拉可任选）、所见即所得的
 //! 富文本编辑区，右上角提供窗口置顶、最小化、最大化 / 还原与关闭按钮。
 //!
 //! 编辑区是一个自绘的富文本视图：正文是纯文本，格式以样式区间 + 行首块级前缀
@@ -899,23 +899,6 @@ impl NoteWindowView {
         cx.notify();
     }
 
-    /// 把便签背景色切换为调色板里的下一种颜色（按 `NoteColor::ALL` 顺序循环）。
-    fn cycle_note_color(&mut self, cx: &mut Context<Self>) {
-        let Some(current) = self.store.read(cx).note(&self.note_id).map(|note| note.color) else {
-            return;
-        };
-        let index = NoteColor::ALL
-            .iter()
-            .position(|color| *color == current)
-            .unwrap_or(0);
-        let next = NoteColor::ALL[(index + 1) % NoteColor::ALL.len()];
-        let id = self.note_id.clone();
-        self.store.update(cx, |store, cx| {
-            store.set_color(&id, next, cx);
-        });
-        cx.notify();
-    }
-
     // ---------- 鼠标命中 ----------
 
     /// 窗口坐标 → 正文里的字节位置（相对内容区坐标）。
@@ -1095,6 +1078,88 @@ impl NoteWindowView {
                 list.into_any_element()
             });
 
+        // 顶栏颜色按钮：点开与分类同款的浮层，列出八种纸张配色供直接选择。
+        let store_for_color = self.store.clone();
+        let note_id_for_color = self.note_id.clone();
+        let color_palette = *p;
+        let color_popover = Popover::new("note-color-popover")
+            .anchor(Anchor::TopLeft)
+            .offset(px(6.))
+            .trigger(ColorTrigger {
+                paper,
+                dark,
+                open: false,
+            })
+            .content(move |_state, _window, cx| {
+                let popover = cx.entity().downgrade();
+                let mut list = v_flex().w(px(160.)).p(px(4.)).gap(px(2.));
+                for (index, color) in NoteColor::ALL.into_iter().enumerate() {
+                    let selected = current_color == color;
+                    let swatch = crate::theme::paper(color, dark);
+                    let store = store_for_color.clone();
+                    let note_id = note_id_for_color.clone();
+                    let popover_for_click = popover.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("note-color-option", index))
+                            .h(px(30.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(7.))
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                color_palette.accent_soft
+                            } else {
+                                color_palette.surface.opacity(0.)
+                            })
+                            .hover(move |style| {
+                                style.bg(if selected {
+                                    color_palette.accent_soft
+                                } else {
+                                    color_palette.surface_hover
+                                })
+                            })
+                            .on_click(move |_, window, cx| {
+                                store.update(cx, |store, cx| {
+                                    store.set_color(&note_id, color, cx);
+                                });
+                                let _ = popover_for_click
+                                    .update(cx, |state, cx| state.dismiss(window, cx));
+                            })
+                            .child(
+                                div()
+                                    .size(px(15.))
+                                    .rounded(px(4.))
+                                    .flex_shrink_0()
+                                    .bg(swatch.bg)
+                                    .border_1()
+                                    .border_color(swatch.accent.opacity(0.55)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .font_weight(if selected { SEMIBOLD } else { MEDIUM })
+                                    .text_color(if selected {
+                                        color_palette.text
+                                    } else {
+                                        color_palette.text_soft
+                                    })
+                                    .child(color.label()),
+                            )
+                            .child(if selected {
+                                icon(IconName::Check, 13., color_palette.accent).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    );
+                }
+                list.into_any_element()
+            });
+
         let brand = h_flex()
             .id("note-window-brand")
             .h_full()
@@ -1171,15 +1236,7 @@ impl NoteWindowView {
             .border_color(paper.line.opacity(0.7))
             .child(brand)
             .child(category_popover)
-            .child(
-                div().ml(px(4.)).child(
-                    color_cycle_button(cx, current_color, paper, dark).on_click(cx.listener(
-                        |this, _, _window, cx| {
-                            this.cycle_note_color(cx);
-                        },
-                    )),
-                ),
-            )
+            .child(color_popover)
             .child(drag_spacer)
             .child(
                 h_flex()
@@ -1895,29 +1952,62 @@ fn word_range(text: &str, index: usize) -> Range<usize> {
     start..end
 }
 
-/// 便签顶栏「分类」右侧的颜色按钮：调色盘图标用当前纸色着色，点击循环切换背景色。
-fn color_cycle_button(cx: &App, color: NoteColor, paper: Paper, dark: bool) -> Button {
-    let idle_bg = paper.line.opacity(if dark { 0.42 } else { 0.55 });
-    let hover_bg = paper.accent.opacity(if dark { 0.30 } else { 0.20 });
-    let press_bg = paper.accent.opacity(if dark { 0.38 } else { 0.26 });
-    let variant = ButtonCustomVariant::new(cx)
-        .color(idle_bg)
-        .foreground(paper.ink)
-        .hover_foreground(paper.ink)
-        .hover(hover_bg)
-        .active(press_bg);
-    Button::new("note-window-color")
-        .custom(variant)
-        .size(px(24.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(paper.line.opacity(0.9))
-        .cursor_pointer()
-        .tooltip(SharedString::from(format!(
-            "切换背景色（当前：{}）",
-            color.label()
-        )))
-        .icon(icon(IconName::Palette, 15., paper.accent))
+/// 便签窗口标题栏里的颜色按钮：只显示调色盘图标，点击打开八种纸张配色的选择浮层。
+#[derive(IntoElement)]
+struct ColorTrigger {
+    paper: Paper,
+    dark: bool,
+    open: bool,
+}
+
+impl Selectable for ColorTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for ColorTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let open_bg = self.paper.accent.opacity(if self.dark { 0.30 } else { 0.20 });
+        let hover_bg = self.paper.accent.opacity(if self.dark { 0.30 } else { 0.20 });
+        let idle_bg = self.paper.line.opacity(if self.dark { 0.42 } else { 0.55 });
+        h_flex()
+            .id("note-color-trigger")
+            .ml(px(4.))
+            .flex_shrink_0()
+            .size(px(24.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if self.open {
+                self.paper.accent.opacity(0.6)
+            } else {
+                self.paper.line.opacity(0.9)
+            })
+            .bg(if self.open { open_bg } else { idle_bg })
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| {
+                style
+                    .bg(hover_bg)
+                    .border_color(self.paper.accent.opacity(0.6))
+            })
+            .child(icon(IconName::Palette, 14., self.paper.accent))
+    }
 }
 
 /// 便签窗口标题栏右侧的窗口按钮（置顶 / 最小化 / 关闭）。
