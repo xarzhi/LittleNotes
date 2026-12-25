@@ -325,19 +325,17 @@ pub enum SortOrder {
 }
 
 impl SortOrder {
+    pub const ALL: [SortOrder; 3] = [
+        Self::UpdatedDesc,
+        Self::CreatedDesc,
+        Self::TitleAsc,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::UpdatedDesc => "最近编辑",
             Self::CreatedDesc => "最近创建",
             Self::TitleAsc => "按标题",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::UpdatedDesc => Self::CreatedDesc,
-            Self::CreatedDesc => Self::TitleAsc,
-            Self::TitleAsc => Self::UpdatedDesc,
         }
     }
 }

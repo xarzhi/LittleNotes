@@ -17,7 +17,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::*;
 
-use std::time::Duration;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 
@@ -65,12 +68,34 @@ enum MainPage {
     Settings,
 }
 
+/// 排序切换时的 FLIP 过渡状态：每张卡片初始应偏移的像素，随进度归零。
+#[derive(Default)]
+struct FlipState {
+    /// 排序前位置减去排序后布局位置得到的位移：正值向下、负值向上；随时间归零。
+    offsets: HashMap<String, Pixels>,
+    /// 过渡进度 0..=1。
+    progress: f32,
+}
+
+/// FLIP 过渡时长与每帧间隔。
+const FLIP_DURATION_MS: f32 = 280.0;
+const FLIP_FRAME_MS: u64 = 16;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
 pub struct NotesApp {
     store: Entity<NotesStore>,
     search_input: Entity<InputState>,
     category_input: Entity<InputState>,
     filter: Filter,
     sort: SortOrder,
+    /// 列表每次 prepaint 后记录的便签卡片边界（窗口坐标），用于排序时计算 FLIP 位移。
+    card_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// 正在进行的排序 FLIP 过渡动画；为 `None` 或进度到达 1 时表示静止。
+    flip: Option<Rc<RefCell<FlipState>>>,
     page: MainPage,
     adding_category: bool,
     /// 鼠标当前悬停的分类行（索引）：数字与删除按钮据此渐隐渐显。
@@ -147,6 +172,8 @@ impl NotesApp {
             category_input,
             filter: Filter::All,
             sort: SortOrder::UpdatedDesc,
+            card_bounds: Rc::new(RefCell::new(HashMap::new())),
+            flip: None,
             page: MainPage::Notes,
             adding_category: false,
             hovered_category: None,
@@ -167,6 +194,91 @@ impl NotesApp {
             .into_iter()
             .cloned()
             .collect()
+    }
+
+    /// 根据上一帧记录的卡片位置与高度，按新排序顺序推算每张卡片的新位置并得到 FLIP 位移。
+    fn compute_flip_offsets(&self, cx: &App) -> Option<HashMap<String, Pixels>> {
+        let ordered = self.visible_notes(cx);
+        let bounds = self.card_bounds.borrow();
+        if ordered.len() <= 1 || bounds.len() != ordered.len() {
+            return None;
+        }
+        let mut base_y: Option<Pixels> = None;
+        for note in &ordered {
+            let b = bounds.get(&note.id)?;
+            base_y = Some(match base_y {
+                Some(y) => y.min(b.origin.y),
+                None => b.origin.y,
+            });
+        }
+        let gap = if self.store.read(cx).settings().card_density == CardDensity::Compact {
+            px(4.)
+        } else {
+            px(8.)
+        };
+        let mut cursor = base_y?;
+        let mut offsets = HashMap::with_capacity(ordered.len());
+        let mut moved = false;
+        for note in &ordered {
+            let b = bounds.get(&note.id)?;
+            let dy = b.origin.y - cursor;
+            if dy != px(0.) {
+                moved = true;
+            }
+            offsets.insert(note.id.clone(), dy);
+            cursor += b.size.height + gap;
+        }
+        moved.then_some(offsets)
+    }
+
+    /// 修改排序方式：立即重排列表，并用 FLIP 位移让卡片从旧位置平滑滑到新位置。
+    fn set_sort(&mut self, sort: SortOrder, cx: &mut Context<Self>) {
+        if self.sort == sort {
+            return;
+        }
+        self.sort = sort;
+        let Some(offsets) = self.compute_flip_offsets(cx) else {
+            self.flip = None;
+            cx.notify();
+            return;
+        };
+        let state = Rc::new(RefCell::new(FlipState {
+            offsets,
+            progress: 0.0,
+        }));
+        self.flip = Some(state.clone());
+        cx.notify();
+
+        let flip = state;
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(FLIP_FRAME_MS))
+                    .await;
+                let progress =
+                    (started.elapsed().as_secs_f32() * 1000.0 / FLIP_DURATION_MS).min(1.0);
+                flip.borrow_mut().progress = progress;
+                let done = progress >= 1.0;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let same = this
+                            .flip
+                            .as_ref()
+                            .is_some_and(|current| Rc::ptr_eq(current, &flip));
+                        if same && done {
+                            this.flip = None;
+                        }
+                        cx.notify();
+                        same
+                    })
+                    .unwrap_or(false);
+                if !alive || done {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 当前筛选的分类被删除后，自动回到「全部便签」。
@@ -1447,19 +1559,7 @@ impl NotesApp {
         } else if is_trash {
             div().into_any_element()
         } else {
-            Button::new("sort-order")
-                .ghost()
-                .small()
-                .compact()
-                .icon(IconName::ArrowUpDown)
-                .label(self.sort.label())
-                .text_color(p.muted)
-                .tooltip("切换排序方式")
-                .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.sort = this.sort.next();
-                    cx.notify();
-                }))
-                .into_any_element()
+            self.render_sort_popover(p, cx)
         };
 
         let header = v_flex()
@@ -1520,9 +1620,43 @@ impl NotesApp {
             );
 
         let body: AnyElement = if notes.is_empty() {
+            self.card_bounds.borrow_mut().clear();
             self.render_list_empty(p, query.trim(), cx)
         } else {
+            // 排序过渡中：每张卡片从旧位置按 FLIP 位移平滑滑向新位置（进度 1 时位移归零）。
+            let (flip_offsets, flip_factor) = match self.flip.as_ref() {
+                Some(state) => {
+                    let state = state.borrow();
+                    if state.progress < 1.0 {
+                        (
+                            state.offsets.clone(),
+                            1.0 - ease_out_cubic(state.progress),
+                        )
+                    } else {
+                        (HashMap::new(), 0.0)
+                    }
+                }
+                None => (HashMap::new(), 0.0),
+            };
+
+            let list_ids: Vec<String> = notes.iter().map(|note| note.id.clone()).collect();
+            let bounds_for_layout = self.card_bounds.clone();
+            let flip_for_layout = self.flip.clone();
+            let ids_for_layout = list_ids.clone();
             let mut list = v_flex()
+                .on_children_prepainted(move |bounds, _window, _cx| {
+                    // 动画进行中卡片带有相对位移，等落定后再记录纯布局位置。
+                    if let Some(flip) = flip_for_layout.as_ref() {
+                        if flip.borrow().progress < 1.0 {
+                            return;
+                        }
+                    }
+                    let mut measured = HashMap::with_capacity(ids_for_layout.len());
+                    for (id, bounds) in ids_for_layout.iter().zip(bounds.iter()) {
+                        measured.insert(id.clone(), *bounds);
+                    }
+                    *bounds_for_layout.borrow_mut() = measured;
+                })
                 .id("notes-list")
                 .flex_1()
                 .min_h_0()
@@ -1533,7 +1667,14 @@ impl NotesApp {
                 .gap(px(if compact { 4. } else { 8. }));
             for note in &notes {
                 let open = self.store.read(cx).is_note_window_open(&note.id, cx);
-                list = list.child(self.render_card(note, open, p, cx));
+                let dy = flip_offsets.get(&note.id).copied().unwrap_or(px(0.)) * flip_factor;
+                let mut wrapper = div()
+                    .relative()
+                    .child(self.render_card(note, open, p, cx));
+                if dy != px(0.) {
+                    wrapper = wrapper.top(dy);
+                }
+                list = list.child(wrapper);
             }
             list.into_any_element()
         };
@@ -1545,6 +1686,85 @@ impl NotesApp {
             .bg(p.list_bg)
             .child(header)
             .child(body)
+            .into_any_element()
+    }
+
+    /// 右上角排序按钮：点击弹出与分类选择同款的浮层，列出全部排序方式，选中后立即重排并播放 FLIP 动画。
+    fn render_sort_popover(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.sort;
+        let palette = *p;
+        let app = cx.entity().downgrade();
+        Popover::new("note-sort-popover")
+            .anchor(Anchor::TopRight)
+            .offset(px(6.))
+            .trigger(SortTrigger {
+                label: current.label().into(),
+                palette,
+                open: false,
+            })
+            .content(move |_state, _window, cx| {
+                let popover = cx.entity().downgrade();
+                let mut list = v_flex().w(px(156.)).p(px(4.)).gap(px(2.));
+                for (index, order) in SortOrder::ALL.into_iter().enumerate() {
+                    let selected = order == current;
+                    let app_for_click = app.clone();
+                    let popover_for_click = popover.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("note-sort-option", index))
+                            .h(px(30.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(7.))
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                palette.accent_soft
+                            } else {
+                                palette.surface.opacity(0.)
+                            })
+                            .hover(move |style| {
+                                style.bg(if selected {
+                                    palette.accent_soft
+                                } else {
+                                    palette.surface_hover
+                                })
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = app_for_click.update(cx, |this: &mut NotesApp, cx| {
+                                    this.set_sort(order, cx);
+                                });
+                                let _ = popover_for_click
+                                    .update(cx, |state, cx| state.dismiss(window, cx));
+                            })
+                            .child(icon(
+                                sort_icon(order),
+                                14.,
+                                if selected { palette.accent } else { palette.muted },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(if selected { SEMIBOLD } else { MEDIUM })
+                                    .text_color(if selected {
+                                        palette.text
+                                    } else {
+                                        palette.text_soft
+                                    })
+                                    .child(order.label()),
+                            )
+                            .child(if selected {
+                                icon(IconName::Check, 13., palette.accent).into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    );
+                }
+                list.into_any_element()
+            })
             .into_any_element()
     }
 
@@ -2766,6 +2986,85 @@ impl NotesApp {
             .child(header)
             .child(scroll)
             .into_any_element()
+    }
+}
+
+/// 排序下拉框的触发按钮：显示当前排序方式，外观与原排序按钮一致，右侧带下拉箭头。
+#[derive(IntoElement)]
+struct SortTrigger {
+    label: SharedString,
+    palette: Palette,
+    open: bool,
+}
+
+impl Selectable for SortTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for SortTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        h_flex()
+            .id("note-sort-trigger")
+            .h(px(26.))
+            .px(px(8.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .items_center()
+            .cursor_pointer()
+            .bg(if self.open {
+                p.accent_soft
+            } else {
+                p.surface.opacity(0.)
+            })
+            .hover(move |style| {
+                style.bg(if self.open {
+                    p.accent_soft
+                } else {
+                    p.surface_hover
+                })
+            })
+            .child(icon(
+                IconName::ArrowUpDown,
+                14.,
+                if self.open { p.accent } else { p.muted },
+            ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(MEDIUM)
+                    .text_color(if self.open { p.accent } else { p.muted })
+                    .child(self.label),
+            )
+            .child(icon(
+                IconName::ChevronDown,
+                11.,
+                if self.open { p.accent } else { p.faint },
+            ))
+    }
+}
+
+fn sort_icon(order: SortOrder) -> IconName {
+    match order {
+        SortOrder::UpdatedDesc => IconName::Clock,
+        SortOrder::CreatedDesc => IconName::CalendarPlus,
+        SortOrder::TitleAsc => IconName::ArrowDownAZ,
     }
 }
 
