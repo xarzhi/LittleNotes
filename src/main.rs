@@ -67,6 +67,8 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // 组件库内置文案（如取色器的调色板 / 色相 / 饱和度 / 亮度）使用中文。
+            gpui_kit::component::set_locale("zh-CN");
             // 先注册内置默认字体，后续窗口与组件渲染即可直接使用。
             fonts::register_default_font(cx);
 

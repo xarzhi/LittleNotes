@@ -1,9 +1,12 @@
-//! 图片查看器：在便签窗口内双击图片后打开的模态弹层，铺满整个便签窗口，
-//! 提供类似前端 Viewer 库的大图浏览体验——深色遮罩、顶部工具栏缩放、
-//! 滚轮缩放、拖拽平移、双击切换缩放、90° 旋转、Esc 或点击图片外空白关闭。
+//! 图片查看器：在便签窗口内双击图片后打开的模态弹层，覆盖便签标题栏以外的
+//! 整个窗口区域。底部工具栏提供缩放、旋转与关闭，左右箭头或方向键浏览当前
+//! 便签里的其他图片；滚轮以鼠标位置为锚点平滑缩放（带过渡动画）、按住图片
+//! 拖动平移、双击切换缩放、Esc 或点击图片外空白关闭。弹层不遮挡标题栏，
+//! 查看图片时仍然可以拖动便签窗口。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -16,11 +19,18 @@ use crate::note_window::NoteWindowView;
 use crate::theme::{SEMIBOLD, c, ui_font_family};
 use crate::ui::icon;
 
+/// 便签窗口标题栏高度：弹层从标题栏下方开始，标题栏保持可拖动窗口。
+const NOTE_HEADER_H: f32 = 38.;
+/// 底部工具栏高度。
 const TOOLBAR_H: f32 = 46.;
 /// 缩放上限（相对于图片原始像素的倍数）。
 const MAX_SCALE: f32 = 8.;
-/// 工具栏与图片区之间的视觉留白。
+/// 图片区四周的视觉留白。
 const STAGE_PADDING: f32 = 24.;
+/// 滚轮每个刻度（一「格」）的缩放量：exp(0.1) ≈ 1.105 倍，缩放细腻平滑。
+const WHEEL_ZOOM_STEP: f32 = 0.10;
+/// 缩放过渡动画时长。
+const ZOOM_ANIM_MS: u64 = 150;
 
 const VIEWER_BG: u32 = 0x141210;
 const VIEWER_BAR: u32 = 0x1F1C19;
@@ -37,8 +47,29 @@ pub enum ViewerDown {
     None,
 }
 
+/// 画廊里的一张图片：路径、弹层工具栏标题与（可选的）原始像素尺寸。
+#[derive(Clone)]
+pub struct GalleryItem {
+    pub path: PathBuf,
+    pub title: String,
+    pub dims: Option<(u32, u32)>,
+}
+
+/// 缩放过渡动画：从当前显示状态平滑过渡到新的目标状态。
+struct ZoomAnim {
+    from_scale: f32,
+    from_pan: Point<f32>,
+    to_scale: f32,
+    to_pan: Point<f32>,
+    start: Instant,
+    duration: Duration,
+}
+
 /// 便签窗口内的图片查看弹层状态，由 [`NoteWindowView`] 持有。
 pub struct ViewerState {
+    /// 当前便签里按正文顺序排列的全部图片，供左右箭头切换。
+    gallery: Vec<GalleryItem>,
+    index: usize,
     path: PathBuf,
     title: SharedString,
     /// 图片的原始像素尺寸（旋转前）。
@@ -47,39 +78,31 @@ pub struct ViewerState {
     rotation: u8,
     /// `true` 时按窗口大小自适应显示；`false` 时使用 `zoom`。
     fit: bool,
-    /// 相对于原始像素的显示比例（`1.0` = 100%）。
+    /// 相对于原始像素的目标显示比例（`1.0` = 100%）。
     zoom: f32,
-    /// 相对图片区中心的平移量（像素）。
+    /// 相对图片区中心的目标平移量（像素）。
     pan: Point<f32>,
     /// 拖拽起点与起始平移量。
     drag: Option<(Point<Pixels>, Point<f32>)>,
     /// 旋转后的缓存图像（避免每帧重复解码）。
     rotated_cache: Option<(u8, Arc<RenderImage>)>,
-    /// 弹层的焦点句柄：打开时聚焦它，键盘（Esc / 缩放）才由弹层响应。
+    /// 缩放过渡动画状态。
+    anim: Option<ZoomAnim>,
+    /// 动画代号：每次开始新动画 / 取消动画都会递增，旧任务据此退出。
+    anim_gen: u64,
+    /// 弹层的焦点句柄：打开时聚焦它，键盘（Esc / 方向键 / 缩放）才由弹层响应。
     focus_handle: FocusHandle,
 }
 
 impl ViewerState {
-    pub fn new(
-        path: PathBuf,
-        title: String,
-        dims: Option<(u32, u32)>,
-        focus_handle: FocusHandle,
-    ) -> Self {
-        let natural = dims
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .map(|(w, h)| (w as f32, h as f32))
-            .or_else(|| {
-                std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| images::image_size(&bytes))
-                    .map(|(w, h)| (w as f32, h as f32))
-            })
-            .filter(|(w, h)| *w > 0. && *h > 0.)
-            .unwrap_or((960., 640.));
-        Self {
-            path,
-            title: title.into(),
+    /// 创建查看弹层；`gallery` 为空时返回 `None`。
+    pub fn new(gallery: Vec<GalleryItem>, index: usize, focus_handle: FocusHandle) -> Option<Self> {
+        let index = index.min(gallery.len().checked_sub(1)?);
+        let item = gallery.get(index)?;
+        let natural = Self::natural_for(&item.path, item.dims);
+        Some(Self {
+            path: item.path.clone(),
+            title: item.title.clone().into(),
             natural,
             rotation: 0,
             fit: true,
@@ -87,16 +110,65 @@ impl ViewerState {
             pan: point(0., 0.),
             drag: None,
             rotated_cache: None,
+            anim: None,
+            anim_gen: 0,
             focus_handle,
-        }
+            gallery,
+            index,
+        })
     }
 
-    /// 图片区尺寸（不含顶部工具栏）。
+    fn natural_for(path: &Path, dims: Option<(u32, u32)>) -> (f32, f32) {
+        dims.filter(|(w, h)| *w > 0 && *h > 0)
+            .map(|(w, h)| (w as f32, h as f32))
+            .or_else(|| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| images::image_size(&bytes))
+                    .map(|(w, h)| (w as f32, h as f32))
+            })
+            .filter(|(w, h)| *w > 0. && *h > 0.)
+            .unwrap_or((960., 640.))
+    }
+
+    fn gallery_len(&self) -> usize {
+        self.gallery.len()
+    }
+
+    /// 切换到画廊里的另一张图片（左右箭头循环切换）。
+    fn step(&mut self, delta: i32, cx: &mut Context<NoteWindowView>) {
+        let count = self.gallery.len();
+        if count < 2 {
+            return;
+        }
+        let next = ((self.index as i32 + delta).rem_euclid(count as i32)) as usize;
+        if next == self.index {
+            return;
+        }
+        let Some(item) = self.gallery.get(next).cloned() else {
+            return;
+        };
+        self.index = next;
+        self.path = item.path;
+        self.title = item.title.into();
+        self.natural = Self::natural_for(&self.path, item.dims);
+        self.rotation = 0;
+        self.fit = true;
+        self.zoom = 1.;
+        self.pan = point(0., 0.);
+        self.drag = None;
+        self.rotated_cache = None;
+        self.anim = None;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 图片区尺寸（不含便签标题栏与底部工具栏）。
     fn area_size(window: &Window) -> (f32, f32) {
         let vp = window.viewport_size();
         (
             f32::from(vp.width).max(1.),
-            (f32::from(vp.height) - TOOLBAR_H).max(1.),
+            (f32::from(vp.height) - NOTE_HEADER_H - TOOLBAR_H).max(1.),
         )
     }
 
@@ -118,6 +190,7 @@ impl ViewerState {
         (avail_w / nw).min(avail_h / nh).min(1.).max(0.01)
     }
 
+    /// 目标显示比例（动画进行中时是动画的终点）。
     fn current_scale(&self, window: &Window) -> f32 {
         if self.fit {
             self.fit_scale(window)
@@ -126,26 +199,127 @@ impl ViewerState {
         }
     }
 
+    /// 当前帧实际用于绘制的比例与平移量：有过渡动画时按缓动插值。
+    fn display_state(&self, window: &Window) -> (f32, Point<f32>) {
+        if let Some(anim) = &self.anim {
+            let elapsed = anim.start.elapsed().as_secs_f32();
+            let progress = (elapsed / anim.duration.as_secs_f32()).clamp(0., 1.);
+            // ease-out cubic
+            let t = 1. - (1. - progress).powi(3);
+            let scale = if anim.from_scale > 0. && anim.to_scale > 0. {
+                anim.from_scale * (anim.to_scale / anim.from_scale).powf(t)
+            } else {
+                anim.to_scale
+            };
+            let pan = point(
+                anim.from_pan.x + (anim.to_pan.x - anim.from_pan.x) * t,
+                anim.from_pan.y + (anim.to_pan.y - anim.from_pan.y) * t,
+            );
+            (scale, pan)
+        } else {
+            (self.current_scale(window), self.pan)
+        }
+    }
+
+    /// 图片区中心（窗口坐标，供缩放锚点使用）。
     fn center(&self, window: &Window) -> Point<Pixels> {
         let (aw, ah) = Self::area_size(window);
-        point(px(aw / 2.), px(TOOLBAR_H + ah / 2.))
+        point(px(aw / 2.), px(NOTE_HEADER_H + ah / 2.))
     }
 
     fn inside_image(&self, position: Point<Pixels>, window: &Window) -> bool {
         let (aw, ah) = Self::area_size(window);
-        let scale = self.current_scale(window);
+        let (scale, pan) = self.display_state(window);
         let (nw, nh) = self.rotated_dims();
         let w = nw * scale;
         let h = nh * scale;
-        let cx0 = aw / 2. + self.pan.x;
-        let cy0 = ah / 2. + self.pan.y;
+        let cx0 = aw / 2. + pan.x;
+        let cy0 = ah / 2. + pan.y;
         let x = f32::from(position.x);
-        let y = f32::from(position.y) - TOOLBAR_H;
+        let y = f32::from(position.y) - NOTE_HEADER_H;
         x >= cx0 - w / 2. && x <= cx0 + w / 2. && y >= cy0 - h / 2. && y <= cy0 + h / 2.
     }
 
     fn min_scale(&self, window: &Window) -> f32 {
         (self.fit_scale(window) * 0.2).max(0.01)
+    }
+
+    /// 指针是否落在左右切换箭头上（窗口坐标）。
+    /// 箭头是图片区之上的独立按钮，底下的图片区收不到鼠标事件时不能把点击当成
+    /// 「点空白关闭」。
+    fn inside_nav(&self, position: Point<Pixels>, window: &Window) -> bool {
+        if self.gallery.len() < 2 {
+            return false;
+        }
+        let (vw, ah) = Self::area_size(window);
+        let nav_top = NOTE_HEADER_H + ((ah - 40.) / 2.).max(8.);
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        if y < nav_top || y > nav_top + 40. {
+            return false;
+        }
+        (x >= 12. && x <= 52.) || (x >= vw - 52. && x <= vw - 12.)
+    }
+
+    /// 启动缩放过渡动画，并在后台按帧通知重绘直到结束。
+    fn animate_to(
+        &mut self,
+        from_scale: f32,
+        from_pan: Point<f32>,
+        to_scale: f32,
+        to_pan: Point<f32>,
+        cx: &mut Context<NoteWindowView>,
+    ) {
+        self.anim = Some(ZoomAnim {
+            from_scale,
+            from_pan,
+            to_scale,
+            to_pan,
+            start: Instant::now(),
+            duration: Duration::from_millis(ZOOM_ANIM_MS),
+        });
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        let generation = self.anim_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let running = this.update(cx, |this, cx| {
+                    let Some(viewer) = this.image_viewer.as_mut() else {
+                        return false;
+                    };
+                    if viewer.anim_gen != generation {
+                        return false;
+                    }
+                    let done = viewer
+                        .anim
+                        .as_ref()
+                        .map_or(true, |anim| anim.start.elapsed() >= anim.duration);
+                    if done {
+                        viewer.anim = None;
+                    }
+                    cx.notify();
+                    !done
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 结束正在进行的过渡动画，并把当前插值出的显示状态固化为目标状态。
+    fn freeze_display(&mut self, window: &Window) {
+        if self.anim.is_some() {
+            let (scale, pan) = self.display_state(window);
+            self.anim = None;
+            self.anim_gen = self.anim_gen.wrapping_add(1);
+            self.fit = false;
+            self.zoom = scale;
+            self.pan = pan;
+        }
     }
 
     /// 把显示比例改到 `target`，并保持锚点（窗口坐标）下的图片内容不动。
@@ -156,40 +330,60 @@ impl ViewerState {
         window: &Window,
         cx: &mut Context<NoteWindowView>,
     ) {
-        let old = self.current_scale(window);
         let target = target.clamp(self.min_scale(window), MAX_SCALE);
+        let old = self.current_scale(window);
         if (target - old).abs() < 0.0001 {
             return;
         }
+        let (from_scale, from_pan) = self.display_state(window);
         let (aw, ah) = Self::area_size(window);
         let ax = f32::from(anchor.x);
-        let ay = f32::from(anchor.y) - TOOLBAR_H;
+        let ay = f32::from(anchor.y) - NOTE_HEADER_H;
         let img_cx = aw / 2. + self.pan.x;
         let img_cy = ah / 2. + self.pan.y;
         let ratio = target / old;
-        self.pan.x += (ax - img_cx) * (1. - ratio);
-        self.pan.y += (ay - img_cy) * (1. - ratio);
+        let new_pan = point(
+            self.pan.x + (ax - img_cx) * (1. - ratio),
+            self.pan.y + (ay - img_cy) * (1. - ratio),
+        );
         self.fit = false;
         self.zoom = target;
+        self.pan = new_pan;
+        self.animate_to(from_scale, from_pan, target, new_pan, cx);
         cx.notify();
     }
 
     fn zoom_by(&mut self, factor: f32, window: &Window, cx: &mut Context<NoteWindowView>) {
         let old = self.current_scale(window);
-        let anchor = self.center(window);
-        self.set_scale(old * factor, anchor, window, cx);
+        self.set_scale(old * factor, self.center(window), window, cx);
     }
 
-    fn actual_size(&mut self, cx: &mut Context<NoteWindowView>) {
+    /// 回到 1:1 原始像素尺寸（居中）。
+    fn actual_size(&mut self, window: &Window, cx: &mut Context<NoteWindowView>) {
+        let (from_scale, from_pan) = self.display_state(window);
+        if !self.fit && (self.zoom - 1.).abs() < 0.0001 {
+            return;
+        }
         self.fit = false;
         self.zoom = 1.;
         self.pan = point(0., 0.);
+        self.animate_to(from_scale, from_pan, 1., point(0., 0.), cx);
         cx.notify();
     }
 
-    fn reset_fit(&mut self, cx: &mut Context<NoteWindowView>) {
+    /// 适应窗口并居中。
+    fn reset_fit(&mut self, window: &Window, cx: &mut Context<NoteWindowView>) {
+        let fit = self.fit_scale(window);
+        let (from_scale, from_pan) = self.display_state(window);
+        let already_fit = self.fit
+            && (from_pan.x.abs() < 0.01 && from_pan.y.abs() < 0.01)
+            && (from_scale - fit).abs() < 0.0005;
         self.fit = true;
+        self.zoom = fit;
         self.pan = point(0., 0.);
+        if !already_fit {
+            self.animate_to(from_scale, from_pan, fit, point(0., 0.), cx);
+        }
         cx.notify();
     }
 
@@ -205,7 +399,7 @@ impl ViewerState {
             let target = (fit * 2.).clamp(self.min_scale(window), MAX_SCALE);
             self.set_scale(target, position, window, cx);
         } else {
-            self.reset_fit(cx);
+            self.reset_fit(window, cx);
         }
     }
 
@@ -236,16 +430,24 @@ impl ViewerState {
         Some(render)
     }
 
-    fn rotate_by(&mut self, delta: i8, cx: &mut Context<NoteWindowView>) {
+    fn rotate_by(
+        &mut self,
+        delta: i8,
+        window: &Window,
+        cx: &mut Context<NoteWindowView>,
+    ) {
         let next = ((self.rotation as i8 + delta).rem_euclid(4)) as u8;
         if next != 0 && self.ensure_rotated(next).is_none() {
             // SVG 等无法按像素旋转的格式保持原样。
             return;
         }
+        self.freeze_display(window);
         self.rotation = next;
         if next == 0 {
             self.rotated_cache = None;
         }
+        self.anim = None;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
         self.pan = point(0., 0.);
         cx.notify();
     }
@@ -260,6 +462,10 @@ impl ViewerState {
             return ViewerDown::None;
         }
         window.focus(&self.focus_handle, cx);
+        if self.inside_nav(event.position, window) {
+            self.drag = None;
+            return ViewerDown::None;
+        }
         if !self.inside_image(event.position, window) {
             return ViewerDown::Close;
         }
@@ -268,14 +474,10 @@ impl ViewerState {
             self.toggle_double_click(event.position, window, cx);
             return ViewerDown::Changed;
         }
-        let scale = self.current_scale(window);
-        let (nw, nh) = self.rotated_dims();
-        let (aw, ah) = Self::area_size(window);
-        // 图片放大到超出可视区域时才允许拖拽平移。
-        if nw * scale > aw || nh * scale > ah {
-            self.drag = Some((event.position, self.pan));
-        }
-        ViewerDown::None
+        self.freeze_display(window);
+        // 按住图片即可拖动平移（不论当前是否超出可视区域）。
+        self.drag = Some((event.position, self.pan));
+        ViewerDown::Changed
     }
 
     fn handle_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<NoteWindowView>) {
@@ -284,6 +486,7 @@ impl ViewerState {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
+            cx.notify();
             return;
         }
         self.pan = point(
@@ -293,8 +496,10 @@ impl ViewerState {
         cx.notify();
     }
 
-    fn handle_up(&mut self) {
-        self.drag = None;
+    fn handle_up(&mut self, cx: &mut Context<NoteWindowView>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn handle_scroll(
@@ -305,14 +510,16 @@ impl ViewerState {
     ) {
         let notches = match event.delta {
             ScrollDelta::Pixels(p) => f32::from(p.y) / 120.,
-            ScrollDelta::Lines(p) => p.y,
+            // Windows 平台一个滚轮刻度通常换算成 3 行（系统设置），这里折算回「格」，
+            // 保证每滚一格只缩放约 10%。
+            ScrollDelta::Lines(p) => p.y / 3.,
         };
         if notches.abs() < 0.001 {
             return;
         }
         let old = self.current_scale(window);
-        // 每个滚轮刻度缩放约 22%，操作更细腻。
-        let factor = (notches * 0.2).exp();
+        // 每个滚轮刻度约 10%（此前一格会被当成多行导致一次放大 80% 以上）。
+        let factor = (notches.clamp(-12., 12.) * WHEEL_ZOOM_STEP).exp();
         self.set_scale(old * factor, event.position, window, cx);
     }
 
@@ -332,6 +539,16 @@ impl ViewerState {
                 cx.stop_propagation();
                 true
             }
+            "left" | "arrowleft" => {
+                cx.stop_propagation();
+                self.step(-1, cx);
+                false
+            }
+            "right" | "arrowright" => {
+                cx.stop_propagation();
+                self.step(1, cx);
+                false
+            }
             "+" | "=" => {
                 cx.stop_propagation();
                 self.zoom_by(1.25, window, cx);
@@ -344,19 +561,19 @@ impl ViewerState {
             }
             "0" => {
                 cx.stop_propagation();
-                self.reset_fit(cx);
+                self.reset_fit(window, cx);
                 false
             }
             "1" => {
                 cx.stop_propagation();
-                self.actual_size(cx);
+                self.actual_size(window, cx);
                 false
             }
             _ => false,
         }
     }
 
-    /// 渲染铺满整个便签窗口的图片查看弹层（遮罩 + 工具栏 + 图片区）。
+    /// 渲染覆盖便签标题栏以外区域的图片查看弹层（图片区 + 底部工具栏 + 左右切换箭头）。
     pub fn render(
         &mut self,
         window: &mut Window,
@@ -365,14 +582,22 @@ impl ViewerState {
         let vp = window.viewport_size();
         let vw = f32::from(vp.width).max(1.);
         let vh = f32::from(vp.height).max(1.);
-        let area_h = (vh - TOOLBAR_H).max(1.);
-        let scale = self.current_scale(window);
+        let stage_h = (vh - NOTE_HEADER_H - TOOLBAR_H).max(1.);
+        let (scale, pan) = self.display_state(window);
         let (nw, nh) = self.rotated_dims();
         let disp_w = (nw * scale).max(1.);
         let disp_h = (nh * scale).max(1.);
-        let left = vw / 2. + self.pan.x - disp_w / 2.;
-        let top = area_h / 2. + self.pan.y - disp_h / 2.;
+        let left = vw / 2. + pan.x - disp_w / 2.;
+        let top = stage_h / 2. + pan.y - disp_h / 2.;
         let percent = (scale * 100.).round() as i32;
+        let count = self.gallery_len();
+        let index = self.index;
+        let dragging = self.drag.is_some();
+        let title_text = if count > 1 {
+            format!("{} · {}/{}", self.title, index + 1, count)
+        } else {
+            self.title.to_string()
+        };
 
         let rotation = self.rotation;
         let source: ImageSource = match self.ensure_rotated(rotation) {
@@ -398,7 +623,7 @@ impl ViewerState {
                     .line_height(px(18.))
                     .font_weight(SEMIBOLD)
                     .text_color(c(VIEWER_TEXT))
-                    .child(self.title.clone()),
+                    .child(title_text),
             );
 
         let zoom_out = viewer_icon_button(
@@ -429,7 +654,7 @@ impl ViewerState {
             "note-viewer-fit",
             IconName::Scan,
             "适应窗口（0）",
-            |this, _window, cx| this.reset_fit(cx),
+            |this, window, cx| this.reset_fit(window, cx),
         );
         let actual = viewer_label_button(
             cx,
@@ -437,7 +662,7 @@ impl ViewerState {
             "note-viewer-actual",
             "1:1",
             "原始尺寸（1）",
-            |this, _window, cx| this.actual_size(cx),
+            |this, window, cx| this.actual_size(window, cx),
         );
         let rotate_left = viewer_icon_button(
             cx,
@@ -445,7 +670,7 @@ impl ViewerState {
             "note-viewer-rotate-left",
             IconName::RotateCcw,
             "向左旋转 90°",
-            |this, _window, cx| this.rotate_by(-1, cx),
+            |this, window, cx| this.rotate_by(-1, window, cx),
         );
         let rotate_right = viewer_icon_button(
             cx,
@@ -453,7 +678,7 @@ impl ViewerState {
             "note-viewer-rotate-right",
             IconName::RotateCw,
             "向右旋转 90°",
-            |this, _window, cx| this.rotate_by(1, cx),
+            |this, window, cx| this.rotate_by(1, window, cx),
         );
         let close = Button::new("note-viewer-close")
             .custom(tool_variant(cx))
@@ -468,7 +693,8 @@ impl ViewerState {
 
         let divider = || div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(c(VIEWER_LINE));
 
-        let header = h_flex()
+        // 工具栏放在底部，贴近窗口下沿。
+        let toolbar = h_flex()
             .id("note-viewer-bar")
             .h(px(TOOLBAR_H))
             .w_full()
@@ -478,7 +704,7 @@ impl ViewerState {
             .pl(px(10.))
             .pr(px(6.))
             .bg(c(VIEWER_BAR))
-            .border_b_1()
+            .border_t_1()
             .border_color(c(VIEWER_LINE))
             .child(title)
             .child(zoom_out)
@@ -499,6 +725,18 @@ impl ViewerState {
             .child(rotate_right)
             .child(divider())
             .child(close);
+
+        let image_container = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(disp_w))
+            .h(px(disp_h));
+        let image_container = if dragging {
+            image_container.cursor_grabbing()
+        } else {
+            image_container.cursor_grab()
+        };
 
         let stage = div()
             .id("note-viewer-stage")
@@ -532,9 +770,9 @@ impl ViewerState {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this: &mut NoteWindowView, _event: &MouseUpEvent, _window, _cx| {
+                cx.listener(|this: &mut NoteWindowView, _event: &MouseUpEvent, _window, cx| {
                     if let Some(viewer) = this.image_viewer.as_mut() {
-                        viewer.handle_up();
+                        viewer.handle_up(cx);
                     }
                 }),
             )
@@ -548,26 +786,70 @@ impl ViewerState {
                 }),
             )
             .child(
-                div()
-                    .absolute()
-                    .left(px(left))
-                    .top(px(top))
-                    .w(px(disp_w))
-                    .h(px(disp_h))
-                    .cursor_pointer()
-                    .child(
-                        gpui_kit::img(source)
-                            .w_full()
-                            .h_full()
-                            .object_fit(gpui_kit::ObjectFit::Contain),
-                    ),
+                image_container.child(
+                    gpui_kit::img(source)
+                        .w_full()
+                        .h_full()
+                        .object_fit(gpui_kit::ObjectFit::Contain),
+                ),
             );
 
-        v_flex()
+        // 左右切换箭头：多张图片时悬浮在图片区两侧中间。
+        let nav_top = ((stage_h - 40.) / 2.).max(8.);
+        let nav = if count > 1 {
+            let prev_focus = focus.clone();
+            let prev = Button::new("note-viewer-prev")
+                .custom(nav_variant(cx))
+                .size(px(40.))
+                .rounded(px(20.))
+                .cursor_pointer()
+                .tooltip(SharedString::from("上一张（←）"))
+                .icon(icon(IconName::ChevronLeft, 22., c(VIEWER_TEXT)))
+                .on_click(cx.listener(move |this: &mut NoteWindowView, _: &ClickEvent, window, cx| {
+                    window.focus(&prev_focus, cx);
+                    if let Some(viewer) = this.image_viewer.as_mut() {
+                        viewer.step(-1, cx);
+                    }
+                }));
+            let next_focus = focus.clone();
+            let next = Button::new("note-viewer-next")
+                .custom(nav_variant(cx))
+                .size(px(40.))
+                .rounded(px(20.))
+                .cursor_pointer()
+                .tooltip(SharedString::from("下一张（→）"))
+                .icon(icon(IconName::ChevronRight, 22., c(VIEWER_TEXT)))
+                .on_click(cx.listener(move |this: &mut NoteWindowView, _: &ClickEvent, window, cx| {
+                    window.focus(&next_focus, cx);
+                    if let Some(viewer) = this.image_viewer.as_mut() {
+                        viewer.step(1, cx);
+                    }
+                }));
+            Some((
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .top(px(nav_top))
+                    .child(prev)
+                    .into_any_element(),
+                div()
+                    .absolute()
+                    .right(px(12.))
+                    .top(px(nav_top))
+                    .child(next)
+                    .into_any_element(),
+            ))
+        } else {
+            None
+        };
+
+        let mut root = v_flex()
             .id("note-image-viewer")
             .absolute()
-            .inset_0()
-            .size_full()
+            .top(px(NOTE_HEADER_H))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
             .font_family(ui_font_family())
             .bg(c(VIEWER_BG))
             .text_color(c(VIEWER_TEXT))
@@ -584,7 +866,7 @@ impl ViewerState {
                     }
                 }),
             )
-            // 铺满窗口的遮罩：拦住所有点击与滚轮，避免穿透到后面的便签内容。
+            // 拦住弹层范围内的事件，避免穿透到后面的便签工具栏与正文。
             .on_mouse_down(MouseButton::Left, |_, _window, cx| {
                 cx.stop_propagation();
             })
@@ -593,9 +875,12 @@ impl ViewerState {
                     cx.stop_propagation();
                 },
             ))
-            .child(header)
             .child(stage)
-            .into_any_element()
+            .child(toolbar);
+        if let Some((prev, next)) = nav {
+            root = root.child(prev).child(next);
+        }
+        root.into_any_element()
     }
 }
 
@@ -606,6 +891,16 @@ fn tool_variant(cx: &App) -> ButtonCustomVariant {
         .hover_foreground(c(VIEWER_TEXT))
         .hover(c(VIEWER_HOVER))
         .active(c(0x4A423A))
+}
+
+/// 左右切换箭头：半透明深色圆钮，悬浮在图片区两侧。
+fn nav_variant(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(c(0x000000).opacity(0.45))
+        .foreground(c(VIEWER_TEXT))
+        .hover_foreground(c(0xFFFFFF))
+        .hover(c(0x000000).opacity(0.72))
+        .active(c(0x000000).opacity(0.86))
 }
 
 fn viewer_icon_button(

@@ -53,6 +53,46 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
+/// 切换窗口最大化 / 还原。
+///
+/// GPUI 在 Windows 上的 `zoom_window()` 只会最大化（`SW_MAXIMIZE`），
+/// 所以已最大化时改由 Win32 `ShowWindow(SW_RESTORE)` 还原到原来的位置和尺寸；
+/// 其他平台沿用 GPUI 自带的切换行为。
+pub fn toggle_maximize(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            // 与 GPUI 最大化一致使用异步版本，让窗口消息（WM_SIZE）照常排队处理，
+            // 否则在点击回调里同步还原会跳过布局刷新，内容仍按最大化尺寸排版。
+            fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
+        }
+
+        const SW_RESTORE: i32 = 9;
+
+        if window.is_maximized() {
+            if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    let hwnd = win32.hwnd.get() as *mut c_void;
+                    unsafe {
+                        ShowWindowAsync(hwnd, SW_RESTORE);
+                    }
+                }
+            }
+        } else {
+            window.zoom_window();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.zoom_window();
+    }
+}
+
 /// 切换窗口是否始终显示在其他窗口之上（置顶）。
 ///
 /// Windows 上通过 `SetWindowPos(HWND_TOPMOST / HWND_NOTOPMOST)` 实现；

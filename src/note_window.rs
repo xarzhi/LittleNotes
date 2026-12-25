@@ -25,10 +25,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::editor::{self, EditorLayout, ImageResolver, LayoutColors, PaintState, RowKind};
-use crate::image_viewer::ViewerState;
+use crate::image_viewer::{GalleryItem, ViewerState};
 use crate::images;
 use crate::model::{UNTITLED, WindowGeometry, format_edited_at};
-use crate::native::set_always_on_top;
+use crate::native::{set_always_on_top, toggle_maximize};
 use crate::richtext::{self, BlockKind, ColorKind, StyleFlag, StyleSpan};
 use crate::store::{NotesStore, UNCATEGORIZED};
 use crate::theme::{
@@ -392,6 +392,8 @@ impl NoteWindowView {
             });
         })
         .detach();
+        // 最大化 / 还原等由窗口管理器触发的尺寸变化也要刷新标题栏按钮图标。
+        cx.notify();
     }
 
     fn flush_pending_bounds(&mut self, cx: &mut Context<Self>) {
@@ -712,23 +714,75 @@ impl NoteWindowView {
 
     // ---------- 图片查看弹层 ----------
 
-    /// 在便签窗口内打开图片查看弹层（铺满窗口的模态遮罩，不新开窗口）。
+    /// 在便签窗口内打开图片查看弹层（位于标题栏下方的模态遮罩，不新开窗口）。
     fn open_image_viewer(
         &mut self,
-        path: PathBuf,
-        title: String,
-        dims: Option<(u32, u32)>,
+        gallery: Vec<GalleryItem>,
+        index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.image_viewer = Some(ViewerState::new(
-            path,
-            title,
-            dims,
-            self.viewer_focus.clone(),
-        ));
-        window.focus(&self.viewer_focus, cx);
-        cx.notify();
+        if let Some(viewer) = ViewerState::new(gallery, index, self.viewer_focus.clone()) {
+            self.image_viewer = Some(viewer);
+            window.focus(&self.viewer_focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// 双击图片时收集当前便签里所有图片组成画廊，并定位到命中的那张打开弹层。
+    fn open_image_viewer_at(
+        &mut self,
+        pos_x: Pixels,
+        pos_y: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let origin = self.content_origin.get();
+        let x = pos_x - origin.x;
+        let y = pos_y - origin.y;
+        if x < px(0.) || y < px(0.) {
+            return false;
+        }
+        let layout = self.layout.clone();
+        let images_dir = self.store.read(cx).images_dir().to_path_buf();
+        let mut gallery: Vec<GalleryItem> = Vec::new();
+        let mut hit_index: Option<usize> = None;
+        for row in &layout.rows {
+            let RowKind::Image {
+                target,
+                alt,
+                width,
+                height,
+                left,
+                missing: false,
+            } = &row.kind
+            else {
+                continue;
+            };
+            let index = gallery.len();
+            let path = images::resolve_target(&images_dir, target);
+            let dims = self.image_dims.get(target).copied().flatten();
+            let title = if alt.trim().is_empty() {
+                let name = target.strip_prefix(images::IMAGE_PREFIX).unwrap_or(target);
+                name.rsplit('/').next().unwrap_or(name).to_string()
+            } else {
+                alt.clone()
+            };
+            gallery.push(GalleryItem { path, title, dims });
+            if hit_index.is_none()
+                && y >= row.y
+                && y <= row.y + px(*height)
+                && x >= px(*left)
+                && x <= px(*left + *width)
+            {
+                hit_index = Some(index);
+            }
+        }
+        let Some(index) = hit_index else {
+            return false;
+        };
+        self.open_image_viewer(gallery, index, window, cx);
+        true
     }
 
     /// 关闭图片查看弹层，并把焦点还给正文。
@@ -880,39 +934,6 @@ impl NoteWindowView {
         None
     }
 
-    /// 返回位置命中的图片（目标与描述文字），用于双击打开大图查看器。
-    fn image_at(&self, pos_x: Pixels, pos_y: Pixels) -> Option<(String, String)> {
-        let origin = self.content_origin.get();
-        let x = pos_x - origin.x;
-        let y = pos_y - origin.y;
-        if x < px(0.) || y < px(0.) {
-            return None;
-        }
-        for row in &self.layout.rows {
-            if y >= row.y && y < row.y + row.height {
-                if let RowKind::Image {
-                    target,
-                    alt,
-                    width,
-                    height,
-                    left,
-                    missing: false,
-                } = &row.kind
-                {
-                    if x >= px(*left)
-                        && x <= px(*left + *width)
-                        && y >= row.y
-                        && y <= row.y + px(*height)
-                    {
-                        return Some((target.clone(), alt.clone()));
-                    }
-                }
-                return None;
-            }
-        }
-        None
-    }
-
     fn link_at(&self, index: usize, cx: &App) -> Option<String> {
         let note = self.store.read(cx).note(&self.note_id)?;
         note.styles
@@ -928,6 +949,7 @@ impl NoteWindowView {
         p: &Palette,
         paper: Paper,
         scale_factor: f32,
+        maximized: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let on_top = self.always_on_top;
@@ -1096,6 +1118,24 @@ impl NoteWindowView {
         let minimize = header_button(cx, "note-window-minimize", IconName::Minus, "最小化", false, paper, dark)
             .on_click(|_, window, _| window.minimize_window());
 
+        let maximize = header_button(
+            cx,
+            "note-window-maximize",
+            if maximized {
+                IconName::Minimize2
+            } else {
+                IconName::Maximize
+            },
+            if maximized { "还原窗口" } else { "最大化" },
+            false,
+            paper,
+            dark,
+        )
+        .on_click(cx.listener(|_, _, window, cx| {
+            toggle_maximize(window);
+            cx.notify();
+        }));
+
         let close = header_button(cx, "note-window-close", IconName::X, "关闭便签", false, paper, dark)
             .on_click(|_, window, _| window.remove_window());
 
@@ -1116,6 +1156,7 @@ impl NoteWindowView {
                     .items_center()
                     .child(pin)
                     .child(minimize)
+                    .child(maximize)
                     .child(close),
             )
             .into_any_element()
@@ -1408,25 +1449,11 @@ impl NoteWindowView {
                         this.toggle_todo_line(line_index, window, cx);
                         return;
                     }
-                    if event.click_count >= 2 {
-                        if let Some((target, alt)) =
-                            this.image_at(event.position.x, event.position.y)
-                        {
-                            this.drag_anchor = None;
-                            let images_dir = this.store.read(cx).images_dir().to_path_buf();
-                            let path = images::resolve_target(&images_dir, &target);
-                            let dims = this.image_dims.get(&target).copied().flatten();
-                            let title = if alt.trim().is_empty() {
-                                let name = target
-                                    .strip_prefix(images::IMAGE_PREFIX)
-                                    .unwrap_or(&target);
-                                name.rsplit('/').next().unwrap_or(name).to_string()
-                            } else {
-                                alt
-                            };
-                            this.open_image_viewer(path, title, dims, window, cx);
-                            return;
-                        }
+                    if event.click_count >= 2
+                        && this.open_image_viewer_at(event.position.x, event.position.y, window, cx)
+                    {
+                        this.drag_anchor = None;
+                        return;
                     }
                     let index = this.index_at(event.position.x, event.position.y);
                     if event.modifiers.control {
@@ -1762,7 +1789,7 @@ impl NoteWindowView {
             .size_full()
             .bg(paper.bg)
             .text_color(paper.ink)
-            .child(self.render_header(p, paper, window.scale_factor(), cx))
+            .child(self.render_header(p, paper, window.scale_factor(), window.is_maximized(), cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -2273,7 +2300,7 @@ impl Render for NoteWindowView {
                     .on_action(cx.listener(Self::on_toggle_text_color))
                     .on_action(cx.listener(Self::on_toggle_highlight))
                     .on_action(cx.listener(Self::on_insert_image))
-                    .child(self.render_header(&p, paper, window.scale_factor(), cx))
+                    .child(self.render_header(&p, paper, window.scale_factor(), window.is_maximized(), cx))
                     .child(self.render_toolbar(&p, paper, cx))
                     .child(panels)
                     .child(self.render_content(&p, paper, window, cx))
