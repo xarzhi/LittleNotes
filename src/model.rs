@@ -81,7 +81,7 @@ pub enum CloseAction {
     /// 关闭主窗口（没有便签窗口时程序随之退出）。
     #[default]
     Exit,
-    /// 把主窗口最小化到任务栏，程序继续在后台运行，可按 Alt + S 唤回。
+    /// 把主窗口隐藏到系统托盘，程序继续在后台运行，可从托盘图标或 Alt + S 唤回。
     Minimize,
 }
 
@@ -89,7 +89,7 @@ impl CloseAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Exit => "关闭并退出",
-            Self::Minimize => "最小化到任务栏",
+            Self::Minimize => "最小化至托盘",
         }
     }
 }

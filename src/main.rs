@@ -17,7 +17,10 @@ mod note_window;
 mod richtext;
 mod store;
 mod theme;
+mod tray;
 mod ui;
+#[cfg(target_os = "windows")]
+mod win32;
 
 use std::time::Duration;
 
@@ -128,6 +131,30 @@ fn main() {
             })
             .detach();
 
+            // 系统托盘图标：左键单击 / 双击打开主页面，右键菜单提供
+            // 「打开主页面」「新建便签」「退出程序」。
+            let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded::<tray::TrayEvent>();
+            tray::spawn_tray(tray_tx);
+            let store_for_tray = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while let Some(event) = tray_rx.next().await {
+                    let store = store_for_tray.clone();
+                    cx.update(|cx| match event {
+                        tray::TrayEvent::OpenMain => {
+                            run_hotkey_action(HotkeyAction::OpenMain, &store, cx);
+                        }
+                        tray::TrayEvent::NewNote => {
+                            run_hotkey_action(HotkeyAction::NewNote, &store, cx);
+                        }
+                        tray::TrayEvent::Quit => {
+                            tray::shutdown();
+                            cx.quit();
+                        }
+                    });
+                }
+            })
+            .detach();
+
             // 系统深浅色轮询：主题设为「跟随系统」时每 2 秒检查一次，系统切换后界面即时跟随。
             let store_for_theme = store.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
@@ -168,4 +195,7 @@ fn main() {
                 }
             }
         });
+
+    // 退出应用后清理托盘图标（如果还没被托盘菜单的退出流程删除）。
+    tray::shutdown();
 }

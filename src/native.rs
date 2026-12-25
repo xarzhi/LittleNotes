@@ -147,3 +147,75 @@ pub fn set_always_on_top(window: &Window, on_top: bool) {
         let _ = (window, on_top);
     }
 }
+
+/// 把窗口隐藏起来（不出现在任务栏和 Alt+Tab 里），用于「关闭主窗口时最小化至托盘」。
+pub fn hide_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
+        }
+
+        const SW_HIDE: i32 = 0;
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                let hwnd = win32.hwnd.get() as *mut c_void;
+                unsafe {
+                    ShowWindowAsync(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// 把隐藏或最小化的窗口重新显示出来（从托盘或全局快捷键唤回主窗口时调用）。
+///
+/// GPUI 的 `activate_window` 只会还原最小化的窗口，不会把 Win32 隐藏的窗口重新显示，
+/// 所以这里先 `ShowWindow` 再交给 GPUI 激活。
+pub fn reveal_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+            fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
+            fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+            fn IsIconic(hwnd: *mut c_void) -> i32;
+        }
+
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                let hwnd = win32.hwnd.get() as *mut c_void;
+                unsafe {
+                    if IsWindowVisible(hwnd) == 0 {
+                        ShowWindow(hwnd, SW_SHOW);
+                    }
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindowAsync(hwnd, SW_RESTORE);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}

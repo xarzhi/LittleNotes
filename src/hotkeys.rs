@@ -275,6 +275,7 @@ mod imp {
     use futures::channel::mpsc::UnboundedSender;
 
     use super::{Hotkey, HotkeyAction, HotkeyEvent, set_hint};
+    use crate::win32::{DispatchMessageW, GetMessageW, Msg, TranslateMessage};
 
     const MOD_NOREPEAT: u32 = 0x4000;
     const WM_HOTKEY: u32 = 0x0312;
@@ -283,34 +284,10 @@ mod imp {
     const HOTKEY_OPEN_MAIN: i32 = 1;
     const HOTKEY_NEW_NOTE: i32 = 2;
 
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    struct Msg {
-        hwnd: *mut c_void,
-        message: u32,
-        wparam: usize,
-        lparam: isize,
-        time: u32,
-        pt: Point,
-    }
-
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterHotKey(hwnd: *mut c_void, id: i32, fsmodifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
-        fn GetMessageW(
-            lpmsg: *mut Msg,
-            hwnd: *mut c_void,
-            wmsgfiltermin: u32,
-            wmsgfiltermax: u32,
-        ) -> i32;
-        fn TranslateMessage(lpmsg: *const Msg) -> i32;
-        fn DispatchMessageW(lpmsg: *const Msg) -> isize;
         fn PostThreadMessageW(idthread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
 

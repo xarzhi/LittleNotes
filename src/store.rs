@@ -94,7 +94,7 @@ pub struct Settings {
     #[serde(default)]
     pub hotkey_new_note: Option<String>,
     // ---- 窗口与启动行为 ----
-    /// 关闭主窗口时的行为：退出，或最小化到任务栏继续后台运行。
+    /// 关闭主窗口时的行为：退出，或隐藏到系统托盘继续后台运行。
     #[serde(default)]
     pub close_action: CloseAction,
     /// 启动时自动重新打开上次未关闭的便签窗口。
@@ -1158,13 +1158,15 @@ impl NotesStore {
         self.main_window
     }
 
-    /// 把主窗口带到最前面；窗口已关闭时清理句柄并返回 `false`。
+    /// 把主窗口带到最前面（若它被最小化到托盘隐藏了，会重新显示）；
+    /// 窗口已关闭时清理句柄并返回 `false`。
     pub fn activate_main_window(&mut self, cx: &mut App) -> bool {
         let Some(handle) = self.main_window else {
             return false;
         };
         if handle
             .update(cx, |_, window, _| {
+                crate::native::reveal_window(window);
                 window.activate_window();
             })
             .is_ok()

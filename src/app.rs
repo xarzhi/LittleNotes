@@ -129,13 +129,13 @@ impl NotesApp {
             cx.notify();
         });
 
-        // 窗口与启动行为：关闭主窗口时按设置「退出」或「最小化到任务栏」。
+        // 窗口与启动行为：关闭主窗口时按设置「退出」或「最小化至托盘」。
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
             match store_for_close.read(cx).settings().close_action {
                 CloseAction::Exit => true,
                 CloseAction::Minimize => {
-                    window.minimize_window();
+                    crate::native::hide_window(window);
                     false
                 }
             }
@@ -763,6 +763,7 @@ impl NotesApp {
     }
 
     fn quit_app(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        crate::tray::shutdown();
         cx.quit();
     }
 
@@ -2063,7 +2064,7 @@ impl NotesApp {
             .child(settings_divider(p))
             .child(setting_row(
                 "关闭主窗口时",
-                "选「最小化到任务栏」后程序继续在后台运行，按「打开主窗口」的全局快捷键可随时唤回；需要彻底退出时可在本页底部点「退出程序」。",
+                "选「最小化至托盘」后主窗口会隐藏到系统托盘，程序继续在后台运行；左键单击托盘图标或按「打开主窗口」的全局快捷键可随时唤回，右键托盘图标可选择「打开主页面」「新建便签」「退出程序」；需要彻底退出时也可在本页底部点「退出程序」。",
                 close_row,
                 p,
             ))
