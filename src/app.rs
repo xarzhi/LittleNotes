@@ -591,11 +591,6 @@ impl NotesApp {
             .update(cx, |store, cx| store.set_card_density(density, cx));
     }
 
-    fn set_image_max_height(&mut self, height: u16, cx: &mut Context<Self>) {
-        self.store
-            .update(cx, |store, cx| store.set_image_max_height(height, cx));
-    }
-
     fn set_trash_retention(&mut self, days: u16, window: &mut Window, cx: &mut Context<Self>) {
         let purged = self
             .store
@@ -2448,33 +2443,11 @@ impl NotesApp {
             .child(settings_divider(p))
             .child(font_row);
 
-        // ---- 编辑细节：图片最大高度 ----
-        let mut height_row = h_flex().gap(px(6.)).flex_shrink_0();
-        for (height, label) in [(160u16, "小 · 160"), (240, "中 · 240"), (360, "大 · 360"), (480, "超大 · 480")] {
-            height_row = height_row.child(
-                option_button(
-                    SharedString::from(format!("image-height-{height}")),
-                    label,
-                    settings.image_max_height == height,
-                    p,
-                    cx,
-                )
-                .on_click(cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.set_image_max_height(height, cx);
-                })),
-            );
-        }
+        // ---- 编辑细节 ----
         let editing_card = settings_card(p)
             .child(setting_row(
-                "图片最大显示高度",
-                "便签正文里的图片独占一行、水平居中，并按正文宽度等比缩放；此选项控制图片高度上限（以默认 550px 高的便签窗口为基准），窗口变高或变宽时图片都会随之放大。修改后所有已打开的便签窗口立即生效。",
-                height_row,
-                p,
-            ))
-            .child(settings_divider(p))
-            .child(setting_row(
-                "正文排版",
-                "正文统一使用 14.5px 字号与 25px 行距，标题、待办、引用、高亮与图片都在同一页内所见即所得；格式快捷键可在便签窗口的工具栏提示里查看。",
+                "正文排版与图片",
+                "正文统一使用 14.5px 字号与 25px 行距，标题、待办、引用、高亮与图片都在同一页内所见即所得；图片独占一行、水平居中，宽度随正文宽度自适应，最大显示到图片原始尺寸；双击图片可打开大图查看器。格式快捷键可在便签窗口的工具栏提示里查看。",
                 div()
                     .text_size(px(11.5))
                     .text_color(p.muted)

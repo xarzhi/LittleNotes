@@ -9,6 +9,7 @@ mod db;
 mod editor;
 mod fonts;
 mod hotkeys;
+mod image_viewer;
 mod images;
 mod model;
 mod native;

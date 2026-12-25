@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui_kit::*;
 
@@ -21,39 +20,17 @@ pub const LINE_HEIGHT: f32 = 25.;
 const EMPTY_LINE_HEIGHT: f32 = 16.;
 const IMAGE_GAP: f32 = 10.;
 const IMAGE_CAPTION: f32 = 20.;
-/// 图片最大显示高度（像素）在默认窗口高度下的基准值，可在设置页「编辑细节」中调整。
-/// 实际显示时会乘以「当前窗口视口高度 / 默认便签窗口高度（550px）」，因此窗口越大图片越大。
-static MAX_IMAGE_H: AtomicU32 = AtomicU32::new(240);
-/// 计算最大图片高度时对应的默认便签窗口高度（与 `NoteSize::Medium::dimensions()` 一致）。
-const REFERENCE_WINDOW_H: f32 = 550.;
-
-/// 设置图片最大显示高度的基准值（80–800px，超出范围会被夹取）。
-pub fn set_max_image_height(height: f32) {
-    MAX_IMAGE_H.store(height.clamp(80., 800.) as u32, Ordering::Relaxed);
-}
-
-/// 当前生效的图片最大显示高度基准值。
-pub fn max_image_height() -> f32 {
-    MAX_IMAGE_H.load(Ordering::Relaxed) as f32
-}
-
-/// 按内容区宽度与最大高度等比缩放图片，并计算水平居中后的左边距。
+/// 按内容区宽度等比缩放图片，并计算水平居中后的左边距。
 ///
-/// 返回 `(显示宽度, 显示高度, 左边距)`。图片会尽量占满内容区宽度（小图也会随窗口放大），
-/// 高度受 `max_height` 约束；因高度受限而变窄时，左右留出相等边距实现居中。
-pub fn fit_image(
-    natural_w: f32,
-    natural_h: f32,
-    content_width: f32,
-    max_height: f32,
-) -> (f32, f32, f32) {
+/// 返回 `(显示宽度, 显示高度, 左边距)`。图片宽度跟随正文宽度变大，
+/// 但最大只显示图片的原始尺寸（不放大超过原始像素），高度随宽度等比变化；
+/// 图片比内容区窄时左右留出相等边距实现居中。
+pub fn fit_image(natural_w: f32, natural_h: f32, content_width: f32) -> (f32, f32, f32) {
     if natural_w <= 0. || natural_h <= 0. || content_width <= 0. {
         return (0., 0., 0.);
     }
-    let max_height = max_height.max(1.);
-    let scale = (content_width / natural_w).min(max_height / natural_h);
-    let width = (natural_w * scale).min(content_width);
-    let height = natural_h * scale;
+    let width = natural_w.min(content_width);
+    let height = natural_h * (width / natural_w);
     let left = ((content_width - width) / 2.).max(0.);
     (width, height, left)
 }
@@ -427,18 +404,11 @@ pub fn build_layout(
             let dims = if exists { images.dims_of(&target) } else { None };
             if exists {
                 let content_w = f32::from(width);
-                // 最大高度随窗口高度等比变化，窗口越大图片显示得越大。
-                let viewport_h = f32::from(window.viewport_size().height);
-                let height_factor = (viewport_h / REFERENCE_WINDOW_H).clamp(0.75, 3.);
-                let max_image_h = max_image_height() * height_factor;
                 let (disp_w, disp_h, left) = match dims {
                     Some((w, h)) if w > 0 && h > 0 => {
-                        fit_image(w as f32, h as f32, content_w, max_image_h)
+                        fit_image(w as f32, h as f32, content_w)
                     }
-                    _ => {
-                        let h = (content_w * 0.62).min(max_image_h);
-                        (content_w, h, 0.)
-                    }
+                    _ => (content_w, content_w * 0.62, 0.),
                 };
                 let caption = if alt.is_empty() { 0. } else { IMAGE_CAPTION };
                 let height = px(disp_h + caption + IMAGE_GAP);
@@ -822,32 +792,38 @@ mod tests {
     }
 
     #[test]
-    fn images_fill_width_center_and_grow_with_the_window() {
+    fn images_follow_window_width_without_exceeding_natural_size() {
         // 宽图（1600×900）在 356 宽的内容区里占满宽度，高度等比。
-        let (w, h, left) = fit_image(1600., 900., 356., 240.);
+        let (w, h, left) = fit_image(1600., 900., 356.);
         assert!((w - 356.).abs() < 0.01);
         assert!((h - 200.25).abs() < 0.01);
         assert!(left.abs() < 0.01);
 
-        // 窗口变宽、变高后，同一张图片随之变大。
-        let (w2, h2, _) = fit_image(1600., 900., 756., 300.);
-        assert!(w2 > w + 0.01 && h2 > h + 0.01);
-        assert!((w2 - 533.33).abs() < 0.02);
-        assert!((h2 - 300.).abs() < 0.01);
+        // 窗口变宽后同一张图片随之变大，直到原始尺寸为止。
+        let (w2, h2, left2) = fit_image(1600., 900., 1000.);
+        assert!((w2 - 1000.).abs() < 0.01);
+        assert!((h2 - 562.5).abs() < 0.01);
+        assert!(left2.abs() < 0.01);
 
-        // 高图受最大高度限制，水平居中（左右边距相等）。
-        let (w3, h3, left3) = fit_image(500., 1000., 356., 240.);
-        assert!((h3 - 240.).abs() < 0.01);
-        assert!((w3 - 120.).abs() < 0.01);
-        assert!((left3 - (356. - 120.) / 2.).abs() < 0.01);
+        // 内容区宽于图片原始宽度时，最多显示原始尺寸并水平居中，不再放大。
+        let (w3, h3, left3) = fit_image(400., 300., 1000.);
+        assert!((w3 - 400.).abs() < 0.01);
+        assert!((h3 - 300.).abs() < 0.01);
+        assert!((left3 - 300.).abs() < 0.01);
 
-        // 小图也会随窗口放大，而不是停留在原始像素。
-        let (w4, h4, left4) = fit_image(64., 64., 356., 240.);
-        assert!((w4 - 240.).abs() < 0.01);
-        assert!((h4 - 240.).abs() < 0.01);
-        assert!((left4 - (356. - 240.) / 2.).abs() < 0.01);
+        // 高图不再被高度上限压缩：宽度同样按内容区宽度等比缩放。
+        let (w4, h4, left4) = fit_image(500., 1000., 356.);
+        assert!((w4 - 356.).abs() < 0.01);
+        assert!((h4 - 712.).abs() < 0.01);
+        assert!(left4.abs() < 0.01);
+
+        // 小图保持原始尺寸（不放大）并居中。
+        let (w5, h5, left5) = fit_image(64., 64., 356.);
+        assert!((w5 - 64.).abs() < 0.01);
+        assert!((h5 - 64.).abs() < 0.01);
+        assert!((left5 - 146.).abs() < 0.01);
 
         // 无效尺寸不应产生 NaN。
-        assert_eq!(fit_image(0., 100., 356., 240.), (0., 0., 0.));
+        assert_eq!(fit_image(0., 100., 356.), (0., 0., 0.));
     }
 }

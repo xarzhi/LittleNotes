@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use crate::autostart;
 use crate::backup;
 use crate::db::Database;
-use crate::editor;
 use crate::fonts::{self, UploadedFont};
 use crate::hotkeys::{Hotkey, HotkeyAction};
 use crate::images;
@@ -79,10 +78,6 @@ pub fn default_categories() -> Vec<String> {
         .collect()
 }
 
-fn default_image_max_height() -> u16 {
-    240
-}
-
 /// 应用设置。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -123,10 +118,6 @@ pub struct Settings {
     /// 便签列表卡片的密度。
     #[serde(default)]
     pub card_density: CardDensity,
-    // ---- 编辑细节 ----
-    /// 便签正文里图片的最大显示高度（像素）。
-    #[serde(default = "default_image_max_height")]
-    pub image_max_height: u16,
 }
 
 impl Default for Settings {
@@ -143,7 +134,6 @@ impl Default for Settings {
             default_category: None,
             default_note_size: NoteSize::default(),
             card_density: CardDensity::default(),
-            image_max_height: default_image_max_height(),
         }
     }
 }
@@ -386,7 +376,6 @@ impl NotesStore {
         }
 
         set_ui_font_family(data.settings.font_family.as_deref());
-        editor::set_max_image_height(f32::from(data.settings.image_max_height));
 
         let mut store = Self {
             data,
@@ -919,10 +908,8 @@ impl NotesStore {
         if before == self.data.settings {
             return false;
         }
-        if before.image_max_height != self.data.settings.image_max_height
-            || before.font_family != self.data.settings.font_family
-        {
-            editor::set_max_image_height(f32::from(self.data.settings.image_max_height));
+        if before.font_family != self.data.settings.font_family {
+            set_ui_font_family(self.data.settings.font_family.as_deref());
         }
         self.commit(cx);
         true
@@ -996,15 +983,6 @@ impl NotesStore {
         self.update_settings(cx, |settings| settings.card_density = density);
     }
 
-    /// 设置便签正文里图片的最大显示高度（像素，夹取到 80–800）。
-    pub fn set_image_max_height(&mut self, height: u16, cx: &mut Context<Self>) {
-        let height = height.clamp(80, 800);
-        let changed = self.update_settings(cx, |settings| settings.image_max_height = height);
-        if changed {
-            cx.notify();
-        }
-    }
-
     /// 把所有设置恢复为出厂默认（便签、分类与数据不受影响），快捷键会尝试释放自定义组合。
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let hotkey_result = self.reset_hotkeys(cx);
@@ -1015,7 +993,6 @@ impl NotesStore {
         };
         self.data.theme = ThemePref::Light;
         set_ui_font_family(None);
-        editor::set_max_image_height(f32::from(self.data.settings.image_max_height));
         let dark = self.is_dark();
         apply_theme(dark, cx);
         self.commit(cx);

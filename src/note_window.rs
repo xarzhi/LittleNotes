@@ -25,6 +25,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::editor::{self, EditorLayout, ImageResolver, LayoutColors, PaintState, RowKind};
+use crate::image_viewer::ViewerState;
 use crate::images;
 use crate::model::{UNTITLED, WindowGeometry, format_edited_at};
 use crate::native::set_always_on_top;
@@ -126,6 +127,10 @@ pub struct NoteWindowView {
     /// 图片原始尺寸缓存（键为图片目标）。
     image_dims: HashMap<String, Option<(u32, u32)>>,
     drag_anchor: Option<usize>,
+    /// 光标闪烁状态与图片查看弹层等窗口内瞬态状态。
+    /// 图片查看弹层打开时铺满窗口，焦点移到弹层上，关闭后恢复正文焦点。
+    pub(crate) image_viewer: Option<ViewerState>,
+    viewer_focus: FocusHandle,
     /// 正文输入引擎当前是否持有焦点（由 Focus / Blur 事件维护）。
     body_focused: bool,
     /// 光标当前是否处于可见相位（闪烁用）。
@@ -331,6 +336,8 @@ impl NoteWindowView {
             content_origin: Rc::new(Cell::new(point(px(0.), px(0.)))),
             image_dims: HashMap::new(),
             drag_anchor: None,
+            image_viewer: None,
+            viewer_focus: cx.focus_handle(),
             body_focused: false,
             caret_visible: true,
             caret_epoch: 0,
@@ -414,9 +421,11 @@ impl NoteWindowView {
     fn sync_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_window_title(window, cx);
         let Some(note) = self.store.read(cx).note(&self.note_id).cloned() else {
+            self.image_viewer = None;
             return;
         };
         if note.trashed {
+            self.image_viewer = None;
             return;
         }
         if self.title_input.read(cx).value().as_ref() != note.title {
@@ -694,7 +703,40 @@ impl NoteWindowView {
     }
 
     fn on_insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {
+        // 图片查看弹层打开时快捷键只由弹层处理，不往正文插图片。
+        if self.image_viewer.is_some() {
+            return;
+        }
         self.insert_image(window, cx);
+    }
+
+    // ---------- 图片查看弹层 ----------
+
+    /// 在便签窗口内打开图片查看弹层（铺满窗口的模态遮罩，不新开窗口）。
+    fn open_image_viewer(
+        &mut self,
+        path: PathBuf,
+        title: String,
+        dims: Option<(u32, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_viewer = Some(ViewerState::new(
+            path,
+            title,
+            dims,
+            self.viewer_focus.clone(),
+        ));
+        window.focus(&self.viewer_focus, cx);
+        cx.notify();
+    }
+
+    /// 关闭图片查看弹层，并把焦点还给正文。
+    pub(crate) fn close_image_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.take().is_some() {
+            self.focus_body(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_link_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -830,6 +872,39 @@ impl NoteWindowView {
                 {
                     if x < row.indent {
                         return Some(line_index);
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// 返回位置命中的图片（目标与描述文字），用于双击打开大图查看器。
+    fn image_at(&self, pos_x: Pixels, pos_y: Pixels) -> Option<(String, String)> {
+        let origin = self.content_origin.get();
+        let x = pos_x - origin.x;
+        let y = pos_y - origin.y;
+        if x < px(0.) || y < px(0.) {
+            return None;
+        }
+        for row in &self.layout.rows {
+            if y >= row.y && y < row.y + row.height {
+                if let RowKind::Image {
+                    target,
+                    alt,
+                    width,
+                    height,
+                    left,
+                    missing: false,
+                } = &row.kind
+                {
+                    if x >= px(*left)
+                        && x <= px(*left + *width)
+                        && y >= row.y
+                        && y <= row.y + px(*height)
+                    {
+                        return Some((target.clone(), alt.clone()));
                     }
                 }
                 return None;
@@ -1332,6 +1407,26 @@ impl NoteWindowView {
                         this.drag_anchor = None;
                         this.toggle_todo_line(line_index, window, cx);
                         return;
+                    }
+                    if event.click_count >= 2 {
+                        if let Some((target, alt)) =
+                            this.image_at(event.position.x, event.position.y)
+                        {
+                            this.drag_anchor = None;
+                            let images_dir = this.store.read(cx).images_dir().to_path_buf();
+                            let path = images::resolve_target(&images_dir, &target);
+                            let dims = this.image_dims.get(&target).copied().flatten();
+                            let title = if alt.trim().is_empty() {
+                                let name = target
+                                    .strip_prefix(images::IMAGE_PREFIX)
+                                    .unwrap_or(&target);
+                                name.rsplit('/').next().unwrap_or(name).to_string()
+                            } else {
+                                alt
+                            };
+                            this.open_image_viewer(path, title, dims, window, cx);
+                            return;
+                        }
                     }
                     let index = this.index_at(event.position.x, event.position.y);
                     if event.modifiers.control {
@@ -2187,11 +2282,20 @@ impl Render for NoteWindowView {
             }
         };
 
-        v_flex()
+        let viewer = self
+            .image_viewer
+            .as_mut()
+            .map(|viewer| viewer.render(window, cx));
+        let mut root = v_flex()
+            .relative()
             .size_full()
             .font_family(font)
             .bg(p.bg)
             .text_color(p.text)
-            .child(body)
+            .child(body);
+        if let Some(viewer) = viewer {
+            root = root.child(viewer);
+        }
+        root
     }
 }

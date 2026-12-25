@@ -491,7 +491,6 @@ impl Database {
             let autostart = if s.autostart { "1" } else { "0" };
             let restore = if s.restore_note_windows { "1" } else { "0" };
             let retention = s.trash_retention_days.to_string();
-            let image_h = s.image_max_height.to_string();
             let close_action = match s.close_action {
                 CloseAction::Exit => "exit",
                 CloseAction::Minimize => "minimize",
@@ -505,7 +504,7 @@ impl Database {
                 CardDensity::Comfortable => "comfortable",
                 CardDensity::Compact => "compact",
             };
-            let pairs: [(&str, Option<&str>); 12] = [
+            let pairs: [(&str, Option<&str>); 11] = [
                 ("autostart", Some(autostart)),
                 ("font_family", s.font_family.as_deref()),
                 ("hotkey_open_main", s.hotkey_open_main.as_deref()),
@@ -517,7 +516,6 @@ impl Database {
                 ("default_category", s.default_category.as_deref()),
                 ("default_note_size", Some(note_size)),
                 ("card_density", Some(density)),
-                ("image_max_height", Some(&image_h)),
             ];
             for (key, value) in pairs {
                 put_setting(&tx, key, value)?;
@@ -561,7 +559,6 @@ impl Database {
     }
 
     fn load_settings(&self) -> Result<Settings, String> {
-        let defaults = Settings::default();
         let color = match self.get_setting("default_color")?.as_deref() {
             Some("cream") => Some(NoteColor::Cream),
             Some("peach") => Some(NoteColor::Peach),
@@ -586,11 +583,6 @@ impl Database {
             Some("compact") => CardDensity::Compact,
             _ => CardDensity::Comfortable,
         };
-        let image_max_height = self
-            .get_setting("image_max_height")?
-            .and_then(|raw| raw.parse::<u16>().ok())
-            .map(|value| value.clamp(80, 800))
-            .unwrap_or(defaults.image_max_height);
         let default_category = self
             .get_setting("default_category")?
             .map(|name| name.trim().to_string())
@@ -610,7 +602,6 @@ impl Database {
             default_category,
             default_note_size,
             card_density,
-            image_max_height,
         })
     }
 
@@ -746,7 +737,6 @@ mod tests {
                 default_category: Some("旅行".to_string()),
                 default_note_size: NoteSize::Large,
                 card_density: CardDensity::Compact,
-                image_max_height: 360,
             },
             open_notes: vec!["n1".to_string(), "n2".to_string()],
         }
