@@ -65,6 +65,10 @@ fn notify_hotkey(store: &Entity<NotesStore>, message: String, cx: &mut App) {
 
 fn main() {
     let data_path = data_dir();
+    // 开机自启传入 --silent：静默启动，只在托盘创建图标，不打开任何窗口。
+    let silent_start = autostart::launched_silently();
+    // 旧版写入的自启命令没有 --silent，升级后首次运行顺手改写为静默启动。
+    autostart::upgrade_startup_command();
 
     application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -177,20 +181,23 @@ fn main() {
                 store.purge_expired_trash(cx);
             });
 
-            // 窗口与启动行为：按设置恢复上次还开着的便签窗口。
-            let (restore, open_ids) = {
-                let store = store.read(cx);
-                (
-                    store.settings().restore_note_windows,
-                    store.open_note_ids().to_vec(),
-                )
-            };
-            open_main_window(store.clone(), cx);
-            if restore {
-                for id in open_ids {
-                    let exists = store.read(cx).note(&id).is_some_and(|note| !note.trashed);
-                    if exists {
-                        open_note_window(store.clone(), id, None, cx);
+            // 窗口与启动行为：按设置恢复上次还开着的便签窗口；
+            // 开机自启的静默启动不打开任何窗口（包括主窗口与便签窗口），只在托盘显示图标。
+            if !silent_start {
+                let (restore, open_ids) = {
+                    let store = store.read(cx);
+                    (
+                        store.settings().restore_note_windows,
+                        store.open_note_ids().to_vec(),
+                    )
+                };
+                open_main_window(store.clone(), cx);
+                if restore {
+                    for id in open_ids {
+                        let exists = store.read(cx).note(&id).is_some_and(|note| !note.trashed);
+                        if exists {
+                            open_note_window(store.clone(), id, None, cx);
+                        }
                     }
                 }
             }

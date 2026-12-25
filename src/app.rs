@@ -530,7 +530,7 @@ impl NotesApp {
         match result {
             Ok(()) => window.push_notification(
                 Notification::success(if enabled {
-                    "已开启开机自启，下次登录系统时会自动启动小纸条。"
+                    "已开启开机自启，下次登录系统时会在系统托盘静默启动（不弹出主窗口）。"
                 } else {
                     "已关闭开机自启。"
                 })
@@ -2330,7 +2330,7 @@ impl NotesApp {
         let general_card = settings_card(p)
             .child(setting_row(
                 "开机自启",
-                "登录系统后自动启动小纸条，随时按全局快捷键记下想法。",
+                "登录系统后静默启动到系统托盘（不弹出主窗口），随时按全局快捷键或点击托盘图标记下想法。",
                 autostart_switch,
                 p,
             ))
