@@ -600,6 +600,21 @@ impl NotesStore {
         true
     }
 
+    /// 修改某张便签的纸张配色（背景色）。
+    pub fn set_color(&mut self, id: &str, color: NoteColor, cx: &mut Context<Self>) -> bool {
+        let Some(note) = self.data.notes.iter_mut().find(|note| note.id == id && !note.trashed)
+        else {
+            return false;
+        };
+        if note.color == color {
+            return false;
+        }
+        note.color = color;
+        Self::touch(note);
+        self.commit(cx);
+        true
+    }
+
     pub fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) -> Option<bool> {
         let note = self.data.notes.iter_mut().find(|note| note.id == id && !note.trashed)?;
         note.pinned = !note.pinned;
