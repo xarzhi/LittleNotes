@@ -1071,7 +1071,7 @@ impl NotesApp {
     // ---------- 侧边栏 ----------
 
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (counts, categories, category_counts, save_failed, settings_selected) = {
+        let (counts, categories, category_counts, settings_selected) = {
             let store = self.store.read(cx);
             let notes = store.notes();
             let categories = store.categories().to_vec();
@@ -1083,7 +1083,6 @@ impl NotesApp {
                 compute_counts(notes),
                 categories,
                 category_counts,
-                store.save_failed(),
                 self.page == MainPage::Settings,
             )
         };
@@ -1376,36 +1375,13 @@ impl NotesApp {
             );
         }
 
-        let status_color = if save_failed { p.danger } else { p.success };
         let footer = h_flex()
             .h(px(54.))
             .flex_shrink_0()
             .px(px(14.))
-            .justify_between()
+            .justify_start()
             .border_t_1()
             .border_color(p.sidebar_border)
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(dot(status_color, 6.))
-                    .child(
-                        v_flex()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(MEDIUM)
-                                    .text_color(p.text_soft)
-                                    .child("本地存储"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(if save_failed { p.danger } else { p.faint })
-                                    .child(if save_failed { "写入失败" } else { "修改已自动保存" }),
-                            ),
-                    ),
-            )
             .child(
                 icon_button(
                     cx,
