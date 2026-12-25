@@ -4,7 +4,7 @@
 //! 主窗口只负责浏览、筛选、分类管理与设置。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -154,6 +154,9 @@ impl NotesApp {
             cx.notify();
         });
 
+        // 窗口移动、缩放或最大化 / 还原后刷新标题栏按钮图标。
+        let bounds_sub = cx.observe_window_bounds(window, |_this, _window, cx| cx.notify());
+
         // 窗口与启动行为：关闭主窗口时按设置「退出」或「最小化至托盘」。
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -179,7 +182,7 @@ impl NotesApp {
             hovered_category: None,
             hotkey_capture: None,
             focus_handle,
-            _subscriptions: vec![search_sub, category_sub, store_sub],
+            _subscriptions: vec![search_sub, category_sub, store_sub, bounds_sub],
         };
         window.focus(&app.focus_handle, cx);
         app
@@ -1031,40 +1034,100 @@ impl NotesApp {
 
     fn render_titlebar(
         &self,
+        window: &Window,
         p: &Palette,
         scale_factor: f32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // 标题栏只保留左侧品牌标识与标语，右侧不再显示保存状态与快捷键提示。
-        TitleBar::new()
+        // 标题栏左侧保留品牌标识与标语，右侧使用与便签窗口一致的最小化 / 最大化(还原) / 关闭按钮。
+        let minimize = titlebar_button(cx, "main-window-minimize", IconName::Minus, "最小化", p)
+            .on_click(|_, window, _| window.minimize_window());
+        let maximized = window.is_maximized();
+        let maximize = titlebar_button(
+            cx,
+            "main-window-maximize",
+            if maximized {
+                IconName::Minimize2
+            } else {
+                IconName::Maximize
+            },
+            if maximized { "还原窗口" } else { "最大化" },
+            p,
+        )
+        .on_click(cx.listener(|_, _, window, cx| {
+            crate::native::toggle_maximize(window);
+            cx.notify();
+        }));
+        let close = titlebar_button(cx, "main-window-close", IconName::X, "关闭", p).on_click(
+            cx.listener(|this, _, window, cx| {
+                match this.store.read(cx).settings().close_action {
+                    CloseAction::Exit => this.quit_app(window, cx),
+                    CloseAction::Minimize => crate::native::hide_window(window),
+                }
+            }),
+        );
+
+        let brand = h_flex()
+            .id("main-titlebar-brand")
+            .h_full()
+            .items_center()
+            .gap(px(9.))
+            .pl(px(12.))
+            .pr(px(4.))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .child(logo_mark(22., scale_factor))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text)
+                    .child("小纸条"),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(12.))
+                    .bg(p.border_strong)
+                    .mx(px(2.)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted)
+                    .child("把灵感，贴在桌面上"),
+            );
+
+        let drag_spacer = div()
+            .id("main-titlebar-drag")
+            .flex_1()
+            .h_full()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            });
+
+        h_flex()
             .h(px(40.))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
             .bg(p.titlebar)
+            .border_b_1()
             .border_color(p.border)
             .text_color(p.text)
+            .child(brand)
+            .child(drag_spacer)
             .child(
                 h_flex()
-                    .w_full()
+                    .pr(px(6.))
+                    .gap(px(2.))
                     .items_center()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(9.))
-                            .child(logo_mark(22., scale_factor))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child("小纸条"),
-                            )
-                            .child(div().w(px(1.)).h(px(12.)).bg(p.border_strong).mx(px(2.)))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.muted)
-                                    .child("把灵感，贴在桌面上"),
-                            ),
-                    ),
+                    .child(minimize)
+                    .child(maximize)
+                    .child(close),
             )
     }
 
@@ -1376,34 +1439,48 @@ impl NotesApp {
         }
 
         let footer = h_flex()
-            .h(px(54.))
+            .h(px(60.))
             .flex_shrink_0()
             .px(px(14.))
             .justify_start()
+            .items_center()
             .border_t_1()
             .border_color(p.sidebar_border)
-            .child(
-                icon_button(
-                    cx,
-                    "open-settings",
-                    IconName::Settings,
-                    "设置",
-                    settings_selected,
-                    p.accent,
-                    p.accent_soft,
-                    p.muted,
-                )
-                .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.page = if this.page == MainPage::Settings {
-                        MainPage::Notes
+            .child({
+                let gear_fg = if settings_selected { p.accent } else { p.muted };
+                let gear_hover_bg = if settings_selected {
+                    p.accent_soft
+                } else {
+                    p.sidebar_hover
+                };
+                let gear_variant = ButtonCustomVariant::new(cx)
+                    .color(if settings_selected {
+                        p.accent_soft
                     } else {
-                        MainPage::Settings
-                    };
-                    this.adding_category = false;
-                    this.hotkey_capture = None;
-                    cx.notify();
-                })),
-            );
+                        p.sidebar.opacity(0.0)
+                    })
+                    .foreground(gear_fg)
+                    .hover_foreground(if settings_selected { p.accent } else { p.text })
+                    .hover(gear_hover_bg)
+                    .active(p.accent_soft);
+                Button::new("open-settings")
+                    .custom(gear_variant)
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .tooltip("设置")
+                    .icon(icon(IconName::Settings, 22., gear_fg))
+                    .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.page = if this.page == MainPage::Settings {
+                            MainPage::Notes
+                        } else {
+                            MainPage::Settings
+                        };
+                        this.adding_category = false;
+                        this.hotkey_capture = None;
+                        cx.notify();
+                    }))
+            });
 
         let body = v_flex()
             .id("sidebar-scroll")
@@ -3262,6 +3339,32 @@ fn option_icon_button(
     }
 }
 
+/// 主窗口标题栏右侧的窗口按钮（最小化 / 最大化·还原 / 关闭）：与便签窗口顶栏按钮同样式的圆角小图标按钮。
+fn titlebar_button(
+    cx: &App,
+    id: &'static str,
+    icon_name: IconName,
+    tooltip: &'static str,
+    p: &Palette,
+) -> Button {
+    let idle_fg = p.text.opacity(0.72);
+    let hover_bg = p.text.opacity(if p.is_dark { 0.22 } else { 0.12 });
+    let press_bg = p.accent.opacity(if p.is_dark { 0.38 } else { 0.26 });
+    let variant = ButtonCustomVariant::new(cx)
+        .color(p.text.opacity(0.0))
+        .foreground(idle_fg)
+        .hover_foreground(p.text)
+        .hover(hover_bg)
+        .active(press_bg);
+    Button::new(id)
+        .custom(variant)
+        .size(px(24.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .tooltip(SharedString::from(tooltip))
+        .icon(icon(icon_name, 15., idle_fg))
+}
+
 impl Render for NotesApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.store.read(cx).is_dark();
@@ -3283,7 +3386,7 @@ impl Render for NotesApp {
             .on_action(cx.listener(Self::on_new_note))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_toggle_theme))
-            .child(self.render_titlebar(&p, scale_factor, cx))
+            .child(self.render_titlebar(window, &p, scale_factor, cx))
             .child(
                 div()
                     .flex()
