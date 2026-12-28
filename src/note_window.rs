@@ -13,10 +13,12 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::component::Selectable;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::prelude::StyledImage as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::*;
 
+use chrono::Local;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -27,7 +29,9 @@ use std::time::Duration;
 use crate::editor::{self, EditorLayout, ImageResolver, LayoutColors, PaintState, RowKind};
 use crate::image_viewer::{GalleryItem, ViewerState};
 use crate::images;
-use crate::model::{NoteColor, UNTITLED, WindowGeometry, format_edited_at};
+use crate::model::{
+    NoteColor, Reminder, UNTITLED, WindowGeometry, format_edited_at, format_reminder_at,
+};
 use crate::native::{set_always_on_top, toggle_maximize};
 use crate::richtext::{self, BlockKind, ColorKind, StyleFlag, StyleSpan};
 use crate::store::{NotesStore, UNCATEGORIZED};
@@ -145,6 +149,16 @@ pub struct NoteWindowView {
     bounds_gen: u64,
     /// 当前已写入窗口（标题栏 / 任务栏）的标题，避免重复设置。
     window_title: String,
+    /// 便签是否已在本窗口内通过 PIN 解锁（仅本次打开窗口期间有效）。
+    unlocked_here: bool,
+    /// 上一次看到的锁定状态，用来发现「别处重新锁定」并收回本窗口的解锁。
+    was_locked: bool,
+    /// 锁屏界面的 PIN 输入框与错误提示。
+    unlock_input: Entity<InputState>,
+    unlock_error: Option<String>,
+    /// 待办提醒面板里的自定义日期 / 时间输入框。
+    reminder_date_input: Entity<InputState>,
+    reminder_time_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -156,19 +170,54 @@ impl NoteWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let note = store.read(cx).note(&note_id).cloned();
-        let title_value = note.as_ref().map(|note| note.title.clone()).unwrap_or_default();
+        let initial_locked = note.as_ref().is_some_and(|note| note.locked);
+        let title_value = if initial_locked {
+            String::new()
+        } else {
+            note.as_ref().map(|note| note.title.clone()).unwrap_or_default()
+        };
         let window_title = note
             .as_ref()
             .map(|note| note.display_title().to_string())
             .unwrap_or_else(|| UNTITLED.to_string());
         window.set_window_title(&window_title);
-        let body_value = note.as_ref().map(|note| note.body.clone()).unwrap_or_default();
+        let body_value = if initial_locked {
+            String::new()
+        } else {
+            note.as_ref().map(|note| note.body.clone()).unwrap_or_default()
+        };
 
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("无标题便签"));
         title_input.update(cx, |state, cx| state.set_value(title_value, window, cx));
 
         let body_input = cx.new(|cx| TextareaState::new(window, cx));
         body_input.update(cx, |state, cx| state.set_value(body_value, window, cx));
+
+        let unlock_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("输入便签锁 PIN"));
+        if initial_locked {
+            unlock_input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        let unlock_sub = cx.subscribe_in(
+            &unlock_input,
+            window,
+            |this: &mut Self, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.try_unlock(window, cx);
+                }
+            },
+        );
+
+        let reminder_date_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("2026-01-31"));
+        let reminder_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("09:30"));
+        let tomorrow = Local::now().date_naive() + chrono::Days::new(1);
+        reminder_date_input.update(cx, |state, cx| {
+            state.set_value(tomorrow.format("%Y-%m-%d").to_string(), window, cx);
+        });
+        reminder_time_input.update(cx, |state, cx| {
+            state.set_value("09:00".to_string(), window, cx);
+        });
 
         let link_text_input = cx.new(|cx| InputState::new(window, cx).placeholder("显示文字"));
         let link_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("链接地址，如 gpui.rs"));
@@ -345,12 +394,19 @@ impl NoteWindowView {
             pending_bounds: None,
             bounds_gen: 0,
             window_title,
+            unlocked_here: false,
+            was_locked: initial_locked,
+            unlock_input,
+            unlock_error: None,
+            reminder_date_input,
+            reminder_time_input,
             _subscriptions: vec![
                 title_sub,
                 body_sub,
                 body_observe,
                 link_url_sub,
                 store_sub,
+                unlock_sub,
                 text_color_sub,
                 background_color_sub,
                 text_color_observe,
@@ -430,14 +486,111 @@ impl NoteWindowView {
             self.image_viewer = None;
             return;
         }
-        if self.title_input.read(cx).value().as_ref() != note.title {
+        // 别处（主窗口）重新锁定：收回本窗口的解锁状态，回到锁屏。
+        if note.locked && !self.was_locked {
+            self.unlocked_here = false;
+            self.unlock_error = None;
+            self.image_viewer = None;
+        }
+        self.was_locked = note.locked;
+        // 锁屏时不让标题与正文留在输入引擎里，避免任何途径读到内容。
+        let hidden = note.locked && !self.unlocked_here;
+        let title_value: String = if hidden { String::new() } else { note.title.clone() };
+        let body_value: String = if hidden { String::new() } else { note.body.clone() };
+        if self.title_input.read(cx).value().to_string() != title_value {
             self.title_input
-                .update(cx, |state, cx| state.set_value(note.title.clone(), window, cx));
+                .update(cx, |state, cx| state.set_value(title_value, window, cx));
         }
-        if self.body_input.read(cx).value().as_ref() != note.body {
+        if self.body_input.read(cx).value().to_string() != body_value {
             self.body_input
-                .update(cx, |state, cx| state.set_value(note.body.clone(), window, cx));
+                .update(cx, |state, cx| state.set_value(body_value, window, cx));
         }
+    }
+
+    /// 校验锁屏里输入的 PIN，成功后在同一窗口内解锁并载入内容。
+    fn try_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pin = self.unlock_input.read(cx).value().to_string();
+        if pin.is_empty() {
+            self.unlock_error = Some("请输入 PIN。".to_string());
+            self.unlock_input.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        if self.store.read(cx).verify_lock_pin(&pin) {
+            self.unlocked_here = true;
+            self.unlock_error = None;
+            self.unlock_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            self.sync_from_store(window, cx);
+            self.focus_body(window, cx);
+            cx.notify();
+        } else {
+            self.unlock_error = Some("PIN 不正确，请重试。".to_string());
+            self.unlock_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    /// 便签窗口顶栏的锁定按钮：未锁定时加锁；已解锁时重新锁定；锁屏时聚焦 PIN 输入框。
+    fn toggle_lock_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locked = self
+            .store
+            .read(cx)
+            .note(&self.note_id)
+            .is_some_and(|note| note.locked);
+        if locked {
+            if self.unlocked_here {
+                self.unlocked_here = false;
+                self.unlock_error = None;
+                self.image_viewer = None;
+                self.drag_anchor = None;
+                self.sync_from_store(window, cx);
+                self.unlock_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.focus(window, cx);
+                });
+                window.push_notification(
+                    Notification::success("便签已重新锁定，需要再次输入 PIN 才能查看。")
+                        .title("便签锁"),
+                    cx,
+                );
+                cx.notify();
+            } else {
+                self.unlock_input.update(cx, |state, cx| state.focus(window, cx));
+            }
+            return;
+        }
+        if !self.store.read(cx).has_lock_pin() {
+            window.push_notification(
+                Notification::error(
+                    "还没有设置便签锁 PIN，请先到主窗口「设置 → 便签锁」中设置。",
+                )
+                .title("无法锁定便签"),
+                cx,
+            );
+            return;
+        }
+        let id = self.note_id.clone();
+        self.store.update(cx, |store, cx| {
+            store.set_note_locked(&id, true, cx);
+        });
+        self.unlocked_here = false;
+        self.unlock_error = None;
+        self.drag_anchor = None;
+        self.image_viewer = None;
+        self.unlock_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        window.push_notification(
+            Notification::success("已锁定该便签，下次打开需要输入 PIN。").title("便签锁"),
+            cx,
+        );
+        cx.notify();
     }
 
     /// 输入引擎的正文变化后，同步样式区间与存储。
@@ -954,6 +1107,12 @@ impl NoteWindowView {
     ) -> AnyElement {
         let on_top = self.always_on_top;
         let dark = p.is_dark;
+        let locked_now = self
+            .store
+            .read(cx)
+            .note(&self.note_id)
+            .is_some_and(|note| note.locked);
+        let unlocked_here = self.unlocked_here;
         let (categories, current) = {
             let store = self.store.read(cx);
             (
@@ -1227,6 +1386,26 @@ impl NoteWindowView {
         let close = header_button(cx, "note-window-close", IconName::X, "关闭便签", false, paper, dark)
             .on_click(|_, window, _| window.remove_window());
 
+        let (lock_icon, lock_tip) = if locked_now && !unlocked_here {
+            (IconName::Lock, "便签已锁定")
+        } else if locked_now {
+            (IconName::LockOpen, "重新锁定便签")
+        } else {
+            (IconName::Lock, "锁定便签（隐藏正文与图片）")
+        };
+        let lock = header_button(
+            cx,
+            "note-window-lock",
+            lock_icon,
+            lock_tip,
+            locked_now,
+            paper,
+            dark,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_lock_here(window, cx);
+        }));
+
         h_flex()
             .h(px(38.))
             .w_full()
@@ -1243,6 +1422,7 @@ impl NoteWindowView {
                     .pr(px(6.))
                     .gap(px(2.))
                     .items_center()
+                    .child(lock)
                     .child(pin)
                     .child(minimize)
                     .child(maximize)
@@ -1591,6 +1771,9 @@ impl NoteWindowView {
         let mut overlays: Vec<AnyElement> = Vec::new();
         // 待办复选框的顶层点击热区：带手型指针，放在鼠标层之上。
         let mut todo_hits: Vec<AnyElement> = Vec::new();
+        // 待办提醒铃铛 / 徽章：同样叠在鼠标层之上，才能正常点击。
+        let mut reminder_hits: Vec<AnyElement> = Vec::new();
+        let reminders = note.reminders.clone();
         for row in &layout.rows {
             match &row.kind {
                 RowKind::Image {
@@ -1680,6 +1863,31 @@ impl NoteWindowView {
                             )
                             .into_any_element(),
                     );
+                    // 未勾选的待办在行尾提供提醒铃铛：已设提醒时显示铃铛与时间。
+                    if !*checked {
+                        if let Some((_, todo_text)) = richtext::todo_at_line(&text, line_index) {
+                            if !todo_text.is_empty() {
+                                let existing =
+                                    reminders.iter().find(|item| item.text == todo_text);
+                                let bell = self.render_reminder_popover(
+                                    line_index,
+                                    &todo_text,
+                                    existing,
+                                    paper,
+                                    p,
+                                    cx,
+                                );
+                                reminder_hits.push(
+                                    div()
+                                        .absolute()
+                                        .right(px(0.))
+                                        .top(row.y + (visible - px(22.)) / 2.)
+                                        .child(bell)
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1794,6 +2002,10 @@ impl NoteWindowView {
         for hit in todo_hits {
             container = container.child(hit);
         }
+        // 待办提醒铃铛再叠在最上面，悬停时显示手型指针。
+        for hit in reminder_hits {
+            container = container.child(hit);
+        }
 
         // 水平内边距由外层内容区统一提供（px(16.)），这里不再重复叠加，
         // 否则正文会相对标题多缩进一层，且超出按 viewport 计算的排版宽度被裁切。
@@ -1831,6 +2043,361 @@ impl NoteWindowView {
             .pb(px(4.))
             .child(title)
             .child(body)
+            .into_any_element()
+    }
+
+    /// 待办行尾的提醒铃铛：未设提醒时显示淡色铃铛，已设提醒时显示「铃铛 + 时间」徽章。
+    /// 点击弹出面板，可快速选择时间、自定义日期时间或移除提醒。
+    fn render_reminder_popover(
+        &self,
+        line_index: usize,
+        todo_text: &str,
+        existing: Option<&Reminder>,
+        paper: Paper,
+        p: &Palette,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = *p;
+        let store = self.store.clone();
+        let note_id = self.note_id.clone();
+        let text = todo_text.to_string();
+        let label: SharedString = existing
+            .map(|item| format_reminder_at(item.at, Local::now()))
+            .unwrap_or_default()
+            .into();
+        let has_reminder = existing.is_some();
+        let fired = existing.is_some_and(|item| item.fired);
+        let date_input = self.reminder_date_input.clone();
+        let time_input = self.reminder_time_input.clone();
+        let dark = p.is_dark;
+        Popover::new(("todo-reminder-popover", line_index))
+            .anchor(Anchor::TopRight)
+            .offset(px(4.))
+            .trigger(ReminderBellTrigger {
+                label,
+                has_reminder,
+                fired,
+                paper,
+                dark,
+                open: false,
+            })
+            .content(move |_state, _window, cx| {
+                let popover = cx.entity().downgrade();
+                let current = store.read(cx).note(&note_id).and_then(|note| {
+                    note.reminders
+                        .iter()
+                        .find(|item| item.text == text)
+                        .cloned()
+                });
+                let now = Local::now();
+                let preview: String = {
+                    let chars: Vec<char> = text.chars().collect();
+                    if chars.len() > 14 {
+                        format!("「{}…」", chars.into_iter().take(14).collect::<String>())
+                    } else {
+                        format!("「{text}」")
+                    }
+                };
+                let mut panel = v_flex().w(px(252.)).p(px(10.)).gap(px(8.)).child(
+                    v_flex()
+                        .gap(px(2.))
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(SEMIBOLD)
+                                .text_color(palette.text)
+                                .child("待办提醒"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(preview),
+                        ),
+                );
+                if let Some(rem) = &current {
+                    panel = panel.child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .w_full()
+                            .child(icon(
+                                if rem.fired {
+                                    IconName::BellCheck
+                                } else {
+                                    IconName::BellRing
+                                },
+                                13.,
+                                if rem.fired {
+                                    palette.muted
+                                } else {
+                                    palette.accent
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text)
+                                    .child(format_reminder_at(rem.at, now)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(palette.muted)
+                                    .child(if rem.fired { "已提醒" } else { "待提醒" }),
+                            ),
+                    );
+                }
+                // 快捷时间按钮
+                let mut quick = h_flex().flex_wrap().gap(px(6.)).w_full();
+                let options: [(&str, i64); 4] = [
+                    ("10 分钟后", 10),
+                    ("30 分钟后", 30),
+                    ("1 小时后", 60),
+                    ("明天 09:00", 0),
+                ];
+                for (index, (label, minutes)) in options.into_iter().enumerate() {
+                    let store = store.clone();
+                    let note_id = note_id.clone();
+                    let text = text.clone();
+                    let popover = popover.clone();
+                    let option_id =
+                        SharedString::from(format!("todo-reminder-quick-{line_index}-{index}"));
+                    let hover_palette = palette;
+                    quick = quick.child(
+                        div()
+                            .id(option_id)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .hover(move |style| style.bg(hover_palette.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_soft)
+                            .child(label)
+                            .on_click(move |_, window, cx| {
+                                let at = if minutes > 0 {
+                                    Some(Local::now() + chrono::Duration::minutes(minutes))
+                                } else {
+                                    let date = Local::now().date_naive() + chrono::Days::new(1);
+                                    date.and_hms_opt(9, 0, 0)
+                                        .and_then(|naive| naive.and_local_timezone(Local).single())
+                                };
+                                if let Some(at) = at {
+                                    store.update(cx, |store, cx| {
+                                        store.set_reminder(&note_id, &text, at, cx);
+                                    });
+                                    let _ = popover
+                                        .update(cx, |state, cx| state.dismiss(window, cx));
+                                }
+                            }),
+                    );
+                }
+                panel = panel.child(quick);
+                // 自定义日期时间
+                let date_for_click = date_input.clone();
+                let time_for_click = time_input.clone();
+                let store_for_set = store.clone();
+                let note_for_set = note_id.clone();
+                let text_for_set = text.clone();
+                let popover_for_set = popover.clone();
+                let set_button = Button::new(SharedString::from(format!(
+                    "todo-reminder-set-{line_index}"
+                )))
+                .outline()
+                .small()
+                .h(px(28.))
+                .label("设定")
+                .on_click(move |_, window, cx| {
+                    let date = date_for_click.read(cx).value().trim().to_string();
+                    let time = time_for_click.read(cx).value().trim().to_string();
+                    let parsed = chrono::NaiveDateTime::parse_from_str(
+                        &format!("{date} {time}"),
+                        "%Y-%m-%d %H:%M",
+                    )
+                    .ok()
+                    .and_then(|naive| naive.and_local_timezone(Local).single());
+                    match parsed {
+                        Some(at) if at > Local::now() => {
+                            store_for_set.update(cx, |store, cx| {
+                                store.set_reminder(&note_for_set, &text_for_set, at, cx);
+                            });
+                            let _ = popover_for_set
+                                .update(cx, |state, cx| state.dismiss(window, cx));
+                        }
+                        Some(_) => {
+                            window.push_notification(
+                                Notification::error("提醒时间需要晚于当前时间。")
+                                    .title("提醒时间无效"),
+                                cx,
+                            );
+                        }
+                        None => {
+                            window.push_notification(
+                                Notification::error(
+                                    "请按 2026-01-31 与 09:30 的格式填写日期和时间。",
+                                )
+                                .title("时间格式有误"),
+                                cx,
+                            );
+                        }
+                    }
+                });
+                panel = panel.child(
+                    v_flex()
+                        .gap(px(5.))
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child("自定义日期与时间"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&date_input).small().w_full()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(62.))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&time_input).small().w_full()),
+                                )
+                                .child(set_button),
+                        ),
+                );
+                if current.is_some() {
+                    let store_for_rm = store.clone();
+                    let note_for_rm = note_id.clone();
+                    let text_for_rm = text.clone();
+                    let popover_for_rm = popover.clone();
+                    let rm_palette = palette;
+                    panel = panel.child(
+                        h_flex().w_full().justify_end().child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "todo-reminder-remove-{line_index}"
+                                )))
+                                .h(px(24.))
+                                .px(px(6.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(palette.danger)
+                                .hover(move |style| style.bg(rm_palette.danger.opacity(0.12)))
+                                .child("移除提醒")
+                                .on_click(move |_, window, cx| {
+                                    store_for_rm.update(cx, |store, cx| {
+                                        store.remove_reminder(&note_for_rm, &text_for_rm, cx);
+                                    });
+                                    let _ = popover_for_rm
+                                        .update(cx, |state, cx| state.dismiss(window, cx));
+                                }),
+                        ),
+                    );
+                }
+                panel.into_any_element()
+            })
+            .into_any_element()
+    }
+
+    /// 便签已锁定时的解锁界面：锁形图标、提示文字、PIN 输入框与解锁按钮。
+    fn render_lock_screen(&self, p: &Palette, paper: Paper, cx: &mut Context<Self>) -> AnyElement {
+        let error = self.unlock_error.clone();
+        let dark = p.is_dark;
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .px(px(26.))
+            .pb(px(24.))
+            .child(
+                div()
+                    .size(px(56.))
+                    .rounded(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(paper.accent.opacity(if dark { 0.24 } else { 0.14 }))
+                    .child(icon(IconName::Lock, 26., paper.accent)),
+            )
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(SEMIBOLD)
+                    .text_color(paper.ink)
+                    .child("此便签已锁定"),
+            )
+            .child(
+                div()
+                    .max_w(px(250.))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(paper.muted)
+                    .child("输入便签锁 PIN 后可查看与编辑内容；解锁只在本次打开窗口期间有效。"),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w(px(250.))
+                    .mt(px(4.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.unlock_input).small().w_full()),
+                    )
+                    .child(
+                        Button::new("note-unlock-submit")
+                            .primary()
+                            .small()
+                            .h(px(30.))
+                            .cursor_pointer()
+                            .label("解锁")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.try_unlock(window, cx);
+                            })),
+                    ),
+            )
+            .when_some(error, |el, message| {
+                el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.danger)
+                        .child(message),
+                )
+            })
+            .child(
+                div()
+                    .max_w(px(260.))
+                    .text_align(gpui_kit::TextAlign::Center)
+                    .text_size(px(11.))
+                    .line_height(px(17.))
+                    .text_color(paper.muted.opacity(0.85))
+                    .child("忘记 PIN？可在主窗口「设置 → 便签锁」中修改 PIN 或关闭便签锁。"),
+            )
             .into_any_element()
     }
 
@@ -1950,6 +2517,108 @@ fn word_range(text: &str, index: usize) -> Range<usize> {
         }
     }
     start..end
+}
+
+/// 待办行尾的提醒触发器：未设提醒时显示淡色小铃铛，已设提醒时显示「铃铛 + 时间」徽章。
+#[derive(IntoElement)]
+struct ReminderBellTrigger {
+    label: SharedString,
+    has_reminder: bool,
+    fired: bool,
+    paper: Paper,
+    dark: bool,
+    open: bool,
+}
+
+impl Selectable for ReminderBellTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for ReminderBellTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let paper = self.paper;
+        let dark = self.dark;
+        let icon_color = if self.fired {
+            paper.muted
+        } else if self.has_reminder || self.open {
+            paper.accent
+        } else {
+            paper.muted.opacity(0.55)
+        };
+        let icon_name = if self.has_reminder {
+            if self.fired {
+                IconName::BellCheck
+            } else {
+                IconName::BellRing
+            }
+        } else {
+            IconName::Bell
+        };
+        let base = h_flex()
+            .h(px(22.))
+            .rounded(px(11.))
+            .px(px(if self.has_reminder { 6. } else { 4. }))
+            .gap(px(4.))
+            .items_center()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if self.has_reminder {
+                paper.accent.opacity(if self.fired { 0.25 } else { 0.45 })
+            } else {
+                paper.line.opacity(0.)
+            })
+            .bg(if self.has_reminder {
+                if self.fired {
+                    paper.line.opacity(0.45)
+                } else {
+                    paper.accent.opacity(if dark { 0.26 } else { 0.15 })
+                }
+            } else {
+                paper.bg.opacity(0.)
+            })
+            .hover(move |style| {
+                style.bg(if self.has_reminder {
+                    if self.fired {
+                        paper.line.opacity(0.6)
+                    } else {
+                        paper.accent.opacity(if dark { 0.34 } else { 0.24 })
+                    }
+                } else {
+                    paper.accent.opacity(if dark { 0.22 } else { 0.12 })
+                })
+            })
+            .child(icon(icon_name, 12., icon_color));
+        if self.has_reminder {
+            base.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(if self.fired {
+                        paper.muted
+                    } else {
+                        paper.accent
+                    })
+                    .child(self.label),
+            )
+        } else {
+            base
+        }
+    }
 }
 
 /// 便签窗口标题栏里的颜色按钮：只显示调色盘图标，点击打开八种纸张配色的选择浮层。
@@ -2378,6 +3047,26 @@ impl Render for NoteWindowView {
             }
             Some(note) => {
                 let paper = paper(note.color, dark);
+                if note.locked && !self.unlocked_here {
+                    // 锁屏：只保留标题栏与 PIN 解锁界面，不渲染工具栏、正文与底部栏。
+                    let header = self.render_header(
+                        &p,
+                        paper,
+                        window.scale_factor(),
+                        window.is_maximized(),
+                        cx,
+                    );
+                    let lock_screen = self.render_lock_screen(&p, paper, cx);
+                    v_flex()
+                        .size_full()
+                        .bg(paper.bg)
+                        .text_color(paper.ink)
+                        .border_1()
+                        .border_color(paper.line.opacity(0.8))
+                        .child(header)
+                        .child(lock_screen)
+                        .into_any_element()
+                } else {
                 let words = note.word_count();
                 let images = richtext::image_count(&note.body);
                 let stats = if images > 0 {
@@ -2453,6 +3142,7 @@ impl Render for NoteWindowView {
                     .child(self.render_content(&p, paper, window, cx))
                     .child(footer)
                     .into_any_element()
+                }
             }
         };
 

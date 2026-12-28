@@ -152,6 +152,19 @@ pub struct WindowGeometry {
     pub height: f32,
 }
 
+/// 便签里某一条待办的定时提醒。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Reminder {
+    pub id: String,
+    /// 对应的待办文字（去掉行首复选框前缀后的内容）。
+    pub text: String,
+    /// 提醒时间。
+    pub at: DateTime<Local>,
+    /// 是否已经提醒过，避免重启后重复弹通知。
+    #[serde(default)]
+    pub fired: bool,
+}
+
 /// 一张便签。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Note {
@@ -175,6 +188,15 @@ pub struct Note {
     pub archived: bool,
     #[serde(default)]
     pub trashed: bool,
+    /// 是否已加锁：标题保留，正文、图片与摘要需输入便签锁 PIN 才能查看。
+    #[serde(default)]
+    pub locked: bool,
+    /// 手动排序时的次序（越小越靠前）。
+    #[serde(default)]
+    pub manual_order: i64,
+    /// 待办提醒列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminders: Vec<Reminder>,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
     #[serde(default)]
@@ -202,6 +224,9 @@ impl Note {
             favorite: false,
             archived: false,
             trashed: false,
+            locked: false,
+            manual_order: 0,
+            reminders: Vec::new(),
             created_at: now,
             updated_at: now,
             trashed_at: None,
@@ -322,13 +347,16 @@ pub enum SortOrder {
     UpdatedDesc,
     CreatedDesc,
     TitleAsc,
+    /// 手动排序：由用户拖动卡片决定顺序。
+    Manual,
 }
 
 impl SortOrder {
-    pub const ALL: [SortOrder; 3] = [
+    pub const ALL: [SortOrder; 4] = [
         Self::UpdatedDesc,
         Self::CreatedDesc,
         Self::TitleAsc,
+        Self::Manual,
     ];
 
     pub fn label(self) -> &'static str {
@@ -336,6 +364,7 @@ impl SortOrder {
             Self::UpdatedDesc => "最近编辑",
             Self::CreatedDesc => "最近创建",
             Self::TitleAsc => "按标题",
+            Self::Manual => "手动排序",
         }
     }
 }
@@ -388,8 +417,11 @@ fn matches_query(note: &Note, terms: &[String]) -> bool {
     let mut haystack = String::with_capacity(note.title.len() + note.body.len() + 16);
     haystack.push_str(&note.title.to_lowercase());
     haystack.push('\n');
-    haystack.push_str(&note.body.to_lowercase());
-    haystack.push('\n');
+    // 已锁定的便签只按标题、分类与颜色检索，不把正文内容暴露给搜索。
+    if !note.locked {
+        haystack.push_str(&note.body.to_lowercase());
+        haystack.push('\n');
+    }
     haystack.push_str(&note.category.to_lowercase());
     haystack.push('\n');
     haystack.push_str(note.color.label());
@@ -428,7 +460,17 @@ pub fn query_notes<'a>(
                 .then_with(|| b.updated_at.cmp(&a.updated_at));
         }
 
+        if sort == SortOrder::Manual {
+            // 手动排序完全按用户拖出来的次序排列，不再把置顶便签强行提到最前。
+            return a
+                .manual_order
+                .cmp(&b.manual_order)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id));
+        }
+
         b.pinned.cmp(&a.pinned).then_with(|| match sort {
+            SortOrder::Manual => std::cmp::Ordering::Equal,
             SortOrder::UpdatedDesc => b
                 .updated_at
                 .cmp(&a.updated_at)
@@ -540,6 +582,20 @@ pub fn format_edited_at(t: DateTime<Local>, now: DateTime<Local>) -> String {
     }
 }
 
+/// 提醒时间的友好描述（用于提醒面板与卡片标记）。
+pub fn format_reminder_at(t: DateTime<Local>, now: DateTime<Local>) -> String {
+    let day_diff = now.date_naive().signed_duration_since(t.date_naive()).num_days();
+    let clock = format!("{:02}:{:02}", t.hour(), t.minute());
+    match day_diff {
+        0 => format!("今天 {clock}"),
+        -1 => format!("明天 {clock}"),
+        -2 => format!("后天 {clock}"),
+        1 => format!("昨天 {clock}"),
+        _ if t.year() == now.year() => format!("{}月{}日 {clock}", t.month(), t.day()),
+        _ => format!("{}年{}月{}日 {clock}", t.year(), t.month(), t.day()),
+    }
+}
+
 /// 首次启动时的示例便签，让新用户一打开就能理解小纸条的用法。
 pub fn seed_notes(now: DateTime<Local>) -> Vec<Note> {
     let make = |title: &str,
@@ -563,6 +619,9 @@ pub fn seed_notes(now: DateTime<Local>) -> Vec<Note> {
             favorite,
             archived,
             trashed: false,
+            locked: false,
+            manual_order: 0,
+            reminders: Vec::new(),
             created_at: now - chrono::Duration::hours(hours_ago + 20),
             updated_at: now - chrono::Duration::hours(hours_ago),
             trashed_at: None,
@@ -673,6 +732,9 @@ mod tests {
             favorite: false,
             archived: false,
             trashed: false,
+            locked: false,
+            manual_order: 0,
+            reminders: Vec::new(),
             created_at: local(2026, 12, 20, 10, 0),
             updated_at: local(2026, 12, 20, 10, 0),
             trashed_at: None,
@@ -844,6 +906,60 @@ mod tests {
         assert_eq!(format_edited_at(local(2026, 12, 27, 22, 10), now), "昨天 22:10");
         assert_eq!(format_edited_at(local(2026, 12, 25, 2, 12), now), "12月25日 02:12");
         assert_eq!(format_edited_at(local(2025, 12, 10, 8, 0), now), "2025年12月10日");
+    }
+
+    #[test]
+    fn manual_sort_follows_manual_order_without_pinning_override() {
+        let mut a = sample("a", "A", "");
+        a.manual_order = 3;
+        a.pinned = true;
+        let mut b = sample("b", "B", "");
+        b.manual_order = 1;
+        let mut c = sample("c", "C", "");
+        c.manual_order = 2;
+        let notes = vec![a, b, c];
+        let sorted = query_notes(&notes, &Filter::All, "", SortOrder::Manual);
+        let ids: Vec<&str> = sorted.iter().map(|note| note.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a"]);
+        assert_eq!(SortOrder::Manual.label(), "手动排序");
+    }
+
+    #[test]
+    fn locked_note_hides_body_from_search_but_keeps_title() {
+        let mut note = sample("a", "会议纪要", "机密结论");
+        let found = query_notes(
+            std::slice::from_ref(&note),
+            &Filter::All,
+            "机密",
+            SortOrder::UpdatedDesc,
+        );
+        assert_eq!(found.len(), 1);
+        note.locked = true;
+        let hidden = query_notes(
+            std::slice::from_ref(&note),
+            &Filter::All,
+            "机密",
+            SortOrder::UpdatedDesc,
+        );
+        assert!(hidden.is_empty());
+        let by_title = query_notes(
+            std::slice::from_ref(&note),
+            &Filter::All,
+            "会议",
+            SortOrder::UpdatedDesc,
+        );
+        assert_eq!(by_title.len(), 1);
+    }
+
+    #[test]
+    fn reminder_time_formatting() {
+        let now = local(2026, 12, 28, 19, 57);
+        assert_eq!(format_reminder_at(local(2026, 12, 28, 21, 30), now), "今天 21:30");
+        assert_eq!(format_reminder_at(local(2026, 12, 29, 9, 0), now), "明天 09:00");
+        assert_eq!(format_reminder_at(local(2026, 12, 30, 9, 0), now), "后天 09:00");
+        assert_eq!(format_reminder_at(local(2026, 12, 27, 9, 0), now), "昨天 09:00");
+        assert_eq!(format_reminder_at(local(2026, 12, 20, 8, 5), now), "12月20日 08:05");
+        assert_eq!(format_reminder_at(local(2027, 1, 2, 9, 0), now), "2027年1月2日 09:00");
     }
 
     #[test]

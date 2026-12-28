@@ -1,6 +1,6 @@
 [package]
 name = "xiaozhitiao"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "小纸条 — 一款使用 GPUI Kit 构建的桌面便签应用"
 license = "MIT"

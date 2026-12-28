@@ -11,6 +11,7 @@ mod fonts;
 mod hotkeys;
 mod image_viewer;
 mod images;
+mod lock;
 mod model;
 mod native;
 mod note_window;
@@ -153,6 +154,42 @@ fn main() {
                         tray::TrayEvent::Quit => {
                             tray::shutdown();
                             cx.quit();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            // 待办提醒：每 10 秒检查一次到期提醒，弹系统托盘气泡；
+            // 主窗口开着时同时弹一条应用内通知。
+            let store_for_reminder = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(10)).await;
+                    let due = cx.update(|cx| {
+                        store_for_reminder.update(cx, |store, cx| {
+                            store.take_due_reminders(chrono::Local::now(), cx)
+                        })
+                    });
+                    if due.is_empty() {
+                        continue;
+                    }
+                    for item in &due {
+                        let body = format!("{} · {}", item.note_title, item.text);
+                        tray::notify("待办提醒 · 小纸条", &body);
+                    }
+                    let _ = cx.update(|cx| {
+                        let Some(handle) = store_for_reminder.read(cx).main_window_handle() else {
+                            return;
+                        };
+                        for item in &due {
+                            let message = format!("{} · {}", item.note_title, item.text);
+                            let _ = handle.update(cx, |_, window, cx| {
+                                window.push_notification(
+                                    Notification::info(message).title("待办提醒"),
+                                    cx,
+                                );
+                            });
                         }
                     });
                 }

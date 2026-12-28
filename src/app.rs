@@ -14,10 +14,11 @@ use gpui_kit::component::{
     Selectable, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::Focusable as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::*;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -86,6 +87,26 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+/// 手动排序时拖拽卡片的状态：记录按下位置与各卡片高度，据此实时计算新的插入位置。
+struct DragSortState {
+    /// 正在拖动的便签 id。
+    id: String,
+    /// 按下时指针到卡片顶部的距离。
+    grab_dy: Pixels,
+    /// 当前指针的窗口 y 坐标。
+    pointer_y: Pixels,
+    /// 拖动开始时列表第一张卡片的顶部（窗口坐标）。
+    list_top: Pixels,
+    /// 每张可见卡片的高度。
+    heights: HashMap<String, Pixels>,
+    /// 卡片之间的间距。
+    gap: Pixels,
+    /// 当前展示顺序（可见便签 id）。
+    order: Vec<String>,
+    /// 被拖动卡片在当前顺序里的布局偏移（相对 list_top）。
+    slot_offset: Pixels,
+}
+
 pub struct NotesApp {
     store: Entity<NotesStore>,
     search_input: Entity<InputState>,
@@ -96,6 +117,8 @@ pub struct NotesApp {
     card_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// 正在进行的排序 FLIP 过渡动画；为 `None` 或进度到达 1 时表示静止。
     flip: Option<Rc<RefCell<FlipState>>>,
+    /// 手动排序模式下正在拖动的卡片。
+    drag_sort: Option<Rc<RefCell<DragSortState>>>,
     page: MainPage,
     adding_category: bool,
     /// 鼠标当前悬停的分类行（索引）：数字与删除按钮据此渐隐渐显。
@@ -177,6 +200,7 @@ impl NotesApp {
             sort: SortOrder::UpdatedDesc,
             card_bounds: Rc::new(RefCell::new(HashMap::new())),
             flip: None,
+            drag_sort: None,
             page: MainPage::Notes,
             adding_category: false,
             hovered_category: None,
@@ -240,6 +264,7 @@ impl NotesApp {
             return;
         }
         self.sort = sort;
+        self.drag_sort = None;
         let Some(offsets) = self.compute_flip_offsets(cx) else {
             self.flip = None;
             cx.notify();
@@ -284,6 +309,119 @@ impl NotesApp {
         .detach();
     }
 
+    /// 手动排序：在卡片左侧的拖动手柄上按下时，记录所有卡片的初始位置与高度。
+    fn start_drag_sort(
+        &mut self,
+        id: &str,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sort != SortOrder::Manual {
+            return;
+        }
+        let notes = self.visible_notes(cx);
+        if notes.len() <= 1 {
+            return;
+        }
+        let bounds = self.card_bounds.borrow();
+        let mut heights = HashMap::with_capacity(notes.len());
+        let mut order = Vec::with_capacity(notes.len());
+        let mut list_top: Option<Pixels> = None;
+        for note in &notes {
+            let Some(bound) = bounds.get(&note.id) else {
+                return;
+            };
+            list_top = Some(match list_top {
+                Some(top) => top.min(bound.origin.y),
+                None => bound.origin.y,
+            });
+            heights.insert(note.id.clone(), bound.size.height);
+            order.push(note.id.clone());
+        }
+        let Some(dragged) = bounds.get(id) else {
+            return;
+        };
+        let list_top = list_top.unwrap_or(px(0.));
+        let grab_dy = event.position.y - dragged.origin.y;
+        let compact = self.store.read(cx).settings().card_density == CardDensity::Compact;
+        let gap = px(if compact { 4. } else { 8. });
+        self.flip = None;
+        self.drag_sort = Some(Rc::new(RefCell::new(DragSortState {
+            id: id.to_string(),
+            grab_dy,
+            pointer_y: event.position.y,
+            list_top,
+            heights,
+            gap,
+            order,
+            slot_offset: px(0.),
+        })));
+        cx.notify();
+    }
+
+    /// 指针移动时按「其余卡片先紧凑排列」的方式计算插入位置，并实时更新顺序。
+    fn update_drag_sort(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(state) = self.drag_sort.as_ref().cloned() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag_sort(cx);
+            return;
+        }
+        let mut drag = state.borrow_mut();
+        drag.pointer_y = event.position.y;
+        let dragged_id = drag.id.clone();
+        let dragged_height = drag.heights.get(&dragged_id).copied().unwrap_or(px(44.));
+        let pointer_center = drag.pointer_y - drag.grab_dy + dragged_height * 0.5;
+        let others: Vec<String> = drag
+            .order
+            .iter()
+            .filter(|item| **item != dragged_id)
+            .cloned()
+            .collect();
+        let mut cursor = px(0.);
+        let mut insert_index = others.len();
+        for (index, other) in others.iter().enumerate() {
+            let height = drag.heights.get(other).copied().unwrap_or(px(44.));
+            let center = drag.list_top + cursor + height * 0.5;
+            if pointer_center < center {
+                insert_index = index;
+                break;
+            }
+            cursor += height + drag.gap;
+        }
+        let mut next_order = others;
+        next_order.insert(insert_index, dragged_id.clone());
+        let changed_order = next_order != drag.order;
+        if changed_order {
+            drag.order = next_order;
+        }
+        let mut slot = px(0.);
+        for item in &drag.order {
+            if item == &dragged_id {
+                break;
+            }
+            slot += drag.heights.get(item).copied().unwrap_or(px(44.)) + drag.gap;
+        }
+        drag.slot_offset = slot;
+        drop(drag);
+        if changed_order {
+            cx.notify();
+        }
+    }
+
+    /// 松开鼠标：把手动排序结果写入存储。
+    fn finish_drag_sort(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.drag_sort.take() else {
+            return;
+        };
+        let order = state.borrow().order.clone();
+        self.store.update(cx, |store, cx| {
+            store.reorder_manual(&order, cx);
+        });
+        cx.notify();
+    }
+
     /// 当前筛选的分类被删除后，自动回到「全部便签」。
     fn reconcile_filter(&mut self, cx: &App) {
         if let Filter::Category(name) = &self.filter {
@@ -297,6 +435,7 @@ impl NotesApp {
         self.page = MainPage::Notes;
         self.adding_category = false;
         self.hotkey_capture = None;
+        self.drag_sort = None;
         self.filter = filter;
         cx.notify();
     }
@@ -339,6 +478,275 @@ impl NotesApp {
     fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
             store.toggle_pin(id, cx);
+        });
+    }
+
+    // ---------- 便签锁 ----------
+
+    /// 请求锁定某张便签：已设置 PIN 时直接锁定，否则先引导设置 PIN。
+    fn request_lock_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (has_pin, already) = {
+            let store = self.store.read(cx);
+            (
+                store.has_lock_pin(),
+                store.note(id).map(|note| note.locked).unwrap_or(false),
+            )
+        };
+        if already {
+            return;
+        }
+        if has_pin {
+            self.store.update(cx, |store, cx| {
+                store.set_note_locked(id, true, cx);
+            });
+            window.push_notification(
+                Notification::success("正文与图片已在列表中隐藏，打开这张便签时需要输入 PIN。")
+                    .title("便签已锁定"),
+                cx,
+            );
+            cx.notify();
+        } else {
+            self.open_set_lock_pin_dialog(Some(id.to_string()), window, cx);
+        }
+    }
+
+    /// 请求取消锁定：先验证当前 PIN，通过后恢复这张便签的正常显示。
+    fn request_unlock_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let pin_input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("输入当前 PIN"));
+        let focus_first = Cell::new(true);
+        let store = self.store.clone();
+        let target_id = id.to_string();
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if focus_first.replace(false) {
+                pin_input.focus_handle(cx).focus(window, cx);
+            }
+            let pin_content = pin_input.clone();
+            let pin_ok = pin_input.clone();
+            let store_ok = store.clone();
+            let target_ok = target_id.clone();
+            alert
+                .title("取消锁定便签")
+                .description("输入便签锁 PIN，验证通过后这张便签会恢复显示正文与图片。")
+                .content(move |content, _, _| {
+                    content.child(Input::new(&pin_content).small().w_full())
+                })
+                .confirm()
+                .show_cancel(true)
+                .ok_text("取消锁定")
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let pin = pin_ok.read(cx).value().to_string();
+                    if !store_ok.read(cx).verify_lock_pin(&pin) {
+                        window.push_notification(
+                            Notification::error("PIN 不正确，请再试一次。").title("无法取消锁定"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    store_ok.update(cx, |store, cx| {
+                        store.set_note_locked(&target_ok, false, cx);
+                    });
+                    window.push_notification(
+                        Notification::success("已取消锁定，便签恢复正常显示。").title("便签锁"),
+                        cx,
+                    );
+                    true
+                })
+        });
+    }
+
+    /// 设置便签锁 PIN 的对话框；`then_lock` 为 `Some` 时设置完成后立刻锁定指定便签。
+    fn open_set_lock_pin_dialog(
+        &mut self,
+        then_lock: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pin_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("4–12 位数字"));
+        let confirm_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("再次输入 PIN"));
+        let focus_first = Cell::new(true);
+        let store = self.store.clone();
+        let lock_id = then_lock.clone();
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if focus_first.replace(false) {
+                pin_input.focus_handle(cx).focus(window, cx);
+            }
+            let pin_content = pin_input.clone();
+            let confirm_content = confirm_input.clone();
+            let pin_ok = pin_input.clone();
+            let confirm_ok = confirm_input.clone();
+            let store_ok = store.clone();
+            let lock_ok = lock_id.clone();
+            let is_locking = lock_ok.is_some();
+            alert
+                .title("设置便签锁 PIN")
+                .description(if is_locking {
+                    "锁定后的便签会隐藏正文与图片，打开时需要输入这条 PIN（4–12 位数字）。"
+                } else {
+                    "设置后即可锁定任意便签，打开锁定便签时需要输入同一条 PIN（4–12 位数字）。"
+                })
+                .content(move |content, _, _| {
+                    content.child(
+                        v_flex()
+                            .gap(px(8.))
+                            .child(Input::new(&pin_content).small().w_full())
+                            .child(Input::new(&confirm_content).small().w_full()),
+                    )
+                })
+                .confirm()
+                .show_cancel(true)
+                .ok_text(if is_locking { "设置并锁定" } else { "保存" })
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let pin = pin_ok.read(cx).value().to_string();
+                    let confirm = confirm_ok.read(cx).value().to_string();
+                    if !crate::lock::valid_pin(&pin) {
+                        window.push_notification(
+                            Notification::error("PIN 需为 4–12 位数字。").title("PIN 无效"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    if pin != confirm {
+                        window.push_notification(
+                            Notification::error("两次输入的 PIN 不一致，请重新输入。")
+                                .title("PIN 不一致"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    store_ok.update(cx, |store, cx| {
+                        let _ = store.set_lock_pin(&pin, cx);
+                        if let Some(id) = &lock_ok {
+                            store.set_note_locked(id, true, cx);
+                        }
+                    });
+                    window.push_notification(
+                        Notification::success("便签锁 PIN 已设置并保存在本机。").title("便签锁"),
+                        cx,
+                    );
+                    true
+                })
+        });
+    }
+
+    /// 修改便签锁 PIN：先验证当前 PIN，再设置并确认新 PIN。
+    fn open_change_lock_pin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("当前 PIN"));
+        let new_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("新的 PIN（4–12 位数字）"));
+        let confirm_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("再次输入新 PIN"));
+        let focus_first = Cell::new(true);
+        let store = self.store.clone();
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if focus_first.replace(false) {
+                current_input.focus_handle(cx).focus(window, cx);
+            }
+            let current_content = current_input.clone();
+            let new_content = new_input.clone();
+            let confirm_content = confirm_input.clone();
+            let current_ok = current_input.clone();
+            let new_ok = new_input.clone();
+            let confirm_ok = confirm_input.clone();
+            let store_ok = store.clone();
+            alert
+                .title("修改便签锁 PIN")
+                .description("已锁定的便签会继续使用新 PIN 保护。")
+                .content(move |content, _, _| {
+                    content.child(
+                        v_flex()
+                            .gap(px(8.))
+                            .child(Input::new(&current_content).small().w_full())
+                            .child(Input::new(&new_content).small().w_full())
+                            .child(Input::new(&confirm_content).small().w_full()),
+                    )
+                })
+                .confirm()
+                .show_cancel(true)
+                .ok_text("保存新 PIN")
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let current = current_ok.read(cx).value().to_string();
+                    let new_pin = new_ok.read(cx).value().to_string();
+                    let confirm = confirm_ok.read(cx).value().to_string();
+                    if !store_ok.read(cx).verify_lock_pin(&current) {
+                        window.push_notification(
+                            Notification::error("当前 PIN 不正确。").title("无法修改 PIN"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    if !crate::lock::valid_pin(&new_pin) {
+                        window.push_notification(
+                            Notification::error("PIN 需为 4–12 位数字。").title("新 PIN 无效"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    if new_pin != confirm {
+                        window.push_notification(
+                            Notification::error("两次输入的新 PIN 不一致。").title("PIN 不一致"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    store_ok.update(cx, |store, cx| {
+                        let _ = store.set_lock_pin(&new_pin, cx);
+                    });
+                    window.push_notification(
+                        Notification::success("便签锁 PIN 已更新。").title("便签锁"),
+                        cx,
+                    );
+                    true
+                })
+        });
+    }
+
+    /// 关闭便签锁：验证当前 PIN 后清除 PIN，并解除所有便签的锁定。
+    fn open_clear_lock_pin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pin_input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("输入当前 PIN"));
+        let focus_first = Cell::new(true);
+        let store = self.store.clone();
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if focus_first.replace(false) {
+                pin_input.focus_handle(cx).focus(window, cx);
+            }
+            let pin_content = pin_input.clone();
+            let pin_ok = pin_input.clone();
+            let store_ok = store.clone();
+            alert
+                .title("关闭便签锁？")
+                .description("验证当前 PIN 后会删除 PIN，并解除所有便签的锁定状态；便签内容不会丢失，之后可以重新设置 PIN。")
+                .content(move |content, _, _| {
+                    content.child(Input::new(&pin_content).small().w_full())
+                })
+                .confirm()
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .ok_text("关闭便签锁")
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let pin = pin_ok.read(cx).value().to_string();
+                    if !store_ok.read(cx).verify_lock_pin(&pin) {
+                        window.push_notification(
+                            Notification::error("PIN 不正确，便签锁未关闭。").title("验证失败"),
+                            cx,
+                        );
+                        return false;
+                    }
+                    store_ok.update(cx, |store, cx| {
+                        store.clear_lock_pin(cx);
+                    });
+                    window.push_notification(
+                        Notification::success("便签锁已关闭，所有便签都已解除锁定。").title("便签锁"),
+                        cx,
+                    );
+                    true
+                })
         });
     }
 
@@ -1588,7 +1996,7 @@ impl NotesApp {
     // ---------- 便签列表 ----------
 
     fn render_list(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let notes = self.visible_notes(cx);
+        let mut notes = self.visible_notes(cx);
         let query = self.search_input.read(cx).value().to_string();
         let count = notes.len();
         let title = self.filter.title();
@@ -1692,6 +2100,32 @@ impl NotesApp {
                 None => (HashMap::new(), 0.0),
             };
 
+            // 手动拖拽进行中：按当前实时顺序渲染卡片，并算出被拖动卡片跟随指针的位移。
+            let drag_view: Option<(String, Pixels)> = match self.drag_sort.as_ref() {
+                Some(state) => {
+                    let state = state.borrow();
+                    if state.order.len() == notes.len() {
+                        let mut map: HashMap<String, Note> = notes
+                            .iter()
+                            .map(|note| (note.id.clone(), note.clone()))
+                            .collect();
+                        let reordered: Vec<Note> = state
+                            .order
+                            .iter()
+                            .filter_map(|id| map.remove(id))
+                            .collect();
+                        if reordered.len() == state.order.len() {
+                            notes = reordered;
+                        }
+                    }
+                    let dy = state.pointer_y
+                        - state.grab_dy
+                        - (state.list_top + state.slot_offset);
+                    Some((state.id.clone(), dy))
+                }
+                None => None,
+            };
+
             let list_ids: Vec<String> = notes.iter().map(|note| note.id.clone()).collect();
             let bounds_for_layout = self.card_bounds.clone();
             let flip_for_layout = self.flip.clone();
@@ -1710,6 +2144,17 @@ impl NotesApp {
                     }
                     *bounds_for_layout.borrow_mut() = measured;
                 })
+                .on_mouse_move(cx.listener(|this: &mut Self, event: &MouseMoveEvent, _window, cx| {
+                    this.update_drag_sort(event, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this: &mut Self, _event: &MouseUpEvent, _window, cx| {
+                        if this.drag_sort.is_some() {
+                            this.finish_drag_sort(cx);
+                        }
+                    }),
+                )
                 .id("notes-list")
                 .flex_1()
                 .min_h_0()
@@ -1721,10 +2166,16 @@ impl NotesApp {
             for note in &notes {
                 let open = self.store.read(cx).is_note_window_open(&note.id, cx);
                 let dy = flip_offsets.get(&note.id).copied().unwrap_or(px(0.)) * flip_factor;
+                let is_dragged = drag_view
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &note.id);
                 let mut wrapper = div()
                     .relative()
                     .child(self.render_card(note, open, p, cx));
-                if dy != px(0.) {
+                if is_dragged {
+                    let (_, drag_dy) = drag_view.as_ref().unwrap();
+                    wrapper = wrapper.top(*drag_dy).shadow_lg();
+                } else if dy != px(0.) {
                     wrapper = wrapper.top(dy);
                 }
                 list = list.child(wrapper);
@@ -1923,9 +2374,18 @@ impl NotesApp {
         let compact = self.store.read(cx).settings().card_density == CardDensity::Compact;
         let paper = paper(note.color, dark);
         let title = note.display_title().to_string();
-        let snippet = note.snippet(120);
+        let locked = note.locked && !note.trashed;
+        let snippet = if locked {
+            String::new()
+        } else {
+            note.snippet(120)
+        };
         let has_body = !snippet.is_empty();
-        let images = richtext::image_count(&note.body);
+        let images = if locked {
+            0
+        } else {
+            richtext::image_count(&note.body)
+        };
         let now = Local::now();
         let time_source = if note.trashed {
             note.trashed_at.unwrap_or(note.updated_at)
@@ -1972,6 +2432,25 @@ impl NotesApp {
                             .child(category),
                     ),
             )
+            .when(locked, |el| {
+                el.child(
+                    h_flex()
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .bg(paper.accent.opacity(if dark { 0.22 } else { 0.14 }))
+                        .gap(px(4.))
+                        .items_center()
+                        .child(icon(IconName::Lock, 11., paper.accent))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(MEDIUM)
+                                .text_color(paper.accent)
+                                .child("已锁定"),
+                        ),
+                )
+            })
             .when(images > 0, |el| {
                 el.child(
                     h_flex()
@@ -2061,7 +2540,20 @@ impl NotesApp {
                     )
                     .child(flags),
             )
-            .child(if has_body {
+            .child(if locked {
+                h_flex()
+                    .mt(px(if compact { 2. } else { 4. }))
+                    .gap(px(5.))
+                    .items_center()
+                    .child(icon(IconName::Lock, 12., paper.muted.opacity(0.85)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(19.))
+                            .text_color(paper.muted)
+                            .child("内容已锁定 · 输入 PIN 解锁后查看"),
+                    )
+            } else if has_body {
                 div()
                     .mt(px(if compact { 2. } else { 4. }))
                     .text_size(px(12.5))
@@ -2110,6 +2602,7 @@ impl NotesApp {
         let is_pinned = note.pinned;
         let is_favorite = note.favorite;
         let is_archived = note.archived;
+        let is_locked = note.locked;
         let more_button = Button::new(SharedString::from(format!("card-more-{}", note.id)))
             .small()
             .compact()
@@ -2139,6 +2632,17 @@ impl NotesApp {
                             .icon(IconName::AppWindow)
                             .on_click(menu_action(view.clone(), card_id.clone(), |this, id, window, cx| {
                                 this.open_note(id, window, cx);
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new(if is_locked { "取消锁定" } else { "锁定便签" })
+                            .icon(if is_locked { IconName::LockOpen } else { IconName::Lock })
+                            .on_click(menu_action(view.clone(), card_id.clone(), move |this, id, window, cx| {
+                                if is_locked {
+                                    this.request_unlock_note(id, window, cx);
+                                } else {
+                                    this.request_lock_note(id, window, cx);
+                                }
                             })),
                     )
                     .separator()
@@ -2188,6 +2692,36 @@ impl NotesApp {
             .child(more_button)
             .into_any_element();
 
+        // 手动排序模式下，每张卡片左侧出现拖动手柄。
+        let grip: Option<AnyElement> = if self.sort == SortOrder::Manual && !is_trash {
+            let drag_id = note.id.clone();
+            Some(
+                div()
+                    .id(SharedString::from(format!("note-card-grip-{}", note.id)))
+                    .w(px(22.))
+                    .h(px(38.))
+                    .ml(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_grab()
+                    .hover(move |style| style.bg(paper.line.opacity(0.5)))
+                    .child(icon(IconName::GripVertical, 14., paper.muted.opacity(0.8)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this: &mut Self, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.start_drag_sort(&drag_id, event, cx);
+                        }),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         h_flex()
             .id(SharedString::from(format!("note-card-row-{}", note.id)))
             .relative()
@@ -2209,6 +2743,7 @@ impl NotesApp {
                     paper.accent.opacity(0.7)
                 })
             })
+            .when_some(grip, |el, grip| el.child(grip))
             .child(content)
             .child(actions)
             .into_any_element()
@@ -2794,6 +3329,87 @@ impl NotesApp {
                 cx,
             ));
 
+        // ---- 便签锁 ----
+        let lock_enabled = settings.lock_pin_hash.is_some();
+        let lock_actions = if lock_enabled {
+            h_flex()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(
+                    Button::new("change-lock-pin")
+                        .outline()
+                        .small()
+                        .h(px(30.))
+                        .icon(IconName::Lock)
+                        .label("修改 PIN")
+                        .on_click(cx.listener(
+                            |this: &mut Self, _: &ClickEvent, window, cx| {
+                                this.open_change_lock_pin_dialog(window, cx);
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("clear-lock-pin")
+                        .outline()
+                        .small()
+                        .h(px(30.))
+                        .icon(IconName::LockOpen)
+                        .label("关闭便签锁")
+                        .on_click(cx.listener(
+                            |this: &mut Self, _: &ClickEvent, window, cx| {
+                                this.open_clear_lock_pin_dialog(window, cx);
+                            },
+                        )),
+                )
+                .into_any_element()
+        } else {
+            Button::new("set-lock-pin")
+                .outline()
+                .small()
+                .h(px(30.))
+                .icon(IconName::Lock)
+                .label("设置便签锁 PIN")
+                .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                    this.open_set_lock_pin_dialog(None, window, cx);
+                }))
+                .into_any_element()
+        };
+        let lock_card = settings_card(p)
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(SEMIBOLD)
+                            .text_color(p.text)
+                            .child("单张便签加锁"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(18.))
+                            .text_color(p.muted)
+                            .child("锁定后的便签会隐藏正文与图片，打开时需要先输入 PIN 解锁；在主窗口便签卡片的「⋯」菜单里可以逐张上锁或取消锁定，卡片上也会显示锁形标记。PIN 只保存在本机数据库里（加盐哈希）。"),
+                    ),
+            )
+            .child(settings_divider(p))
+            .child(setting_row(
+                if lock_enabled {
+                    "便签锁已开启"
+                } else {
+                    "便签锁未开启"
+                },
+                if lock_enabled {
+                    "可以修改 PIN；关闭便签锁会同时解锁全部已锁定的便签，之后可重新设置。"
+                } else {
+                    "设置一条 4–12 位数字的 PIN 后，就可以给任意便签加锁。"
+                },
+                lock_actions,
+                p,
+            ));
+
         // ---- 数据与备份 ----
         let open_dir_button = Button::new("open-data-dir")
             .outline()
@@ -3025,6 +3641,8 @@ impl NotesApp {
                     .child(editing_card)
                     .child(section_label("快捷键设置", p, 10.))
                     .child(hotkey_card)
+                    .child(section_label("便签锁", p, 10.))
+                    .child(lock_card)
                     .child(section_label("数据与备份", p, 10.))
                     .child(data_card)
                     .child(section_label("关于与维护", p, 10.))
@@ -3118,6 +3736,7 @@ fn sort_icon(order: SortOrder) -> IconName {
         SortOrder::UpdatedDesc => IconName::Clock,
         SortOrder::CreatedDesc => IconName::CalendarPlus,
         SortOrder::TitleAsc => IconName::ArrowDownAZ,
+        SortOrder::Manual => IconName::ListOrdered,
     }
 }
 

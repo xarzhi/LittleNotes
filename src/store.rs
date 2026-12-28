@@ -22,8 +22,10 @@ use crate::db::Database;
 use crate::fonts::{self, UploadedFont};
 use crate::hotkeys::{Hotkey, HotkeyAction};
 use crate::images;
+use crate::lock;
 use crate::model::{
-    CardDensity, CloseAction, Note, NoteColor, NoteSize, ThemePref, WindowGeometry, seed_notes,
+    CardDensity, CloseAction, Note, NoteColor, NoteSize, Reminder, ThemePref, WindowGeometry,
+    seed_notes,
 };
 use crate::native;
 use crate::theme::{apply_theme, set_ui_font_family};
@@ -78,6 +80,14 @@ pub fn default_categories() -> Vec<String> {
         .collect()
 }
 
+/// 一条到点的待办提醒（用于系统通知）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueReminder {
+    pub note_id: String,
+    pub note_title: String,
+    pub text: String,
+}
+
 /// 应用设置。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -118,6 +128,9 @@ pub struct Settings {
     /// 便签列表卡片的密度。
     #[serde(default)]
     pub card_density: CardDensity,
+    /// 便签锁 PIN 的加盐 SHA-256 摘要；`None` 表示尚未设置便签锁。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_pin_hash: Option<String>,
 }
 
 impl Default for Settings {
@@ -134,6 +147,7 @@ impl Default for Settings {
             default_category: None,
             default_note_size: NoteSize::default(),
             card_density: CardDensity::default(),
+            lock_pin_hash: None,
         }
     }
 }
@@ -514,7 +528,16 @@ impl NotesStore {
             .settings
             .default_color
             .unwrap_or_else(NoteColor::random);
-        let note = Note::new(color, category);
+        let next_order = self
+            .data
+            .notes
+            .iter()
+            .map(|note| note.manual_order)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut note = Note::new(color, category);
+        note.manual_order = next_order;
         let id = note.id.clone();
         self.data.notes.insert(0, note);
         self.commit(cx);
@@ -613,6 +636,251 @@ impl NotesStore {
         Self::touch(note);
         self.commit(cx);
         true
+    }
+
+    // ---------- 便签锁 ----------
+
+    /// 是否已经设置过便签锁 PIN。
+    pub fn has_lock_pin(&self) -> bool {
+        self.data
+            .settings
+            .lock_pin_hash
+            .as_deref()
+            .is_some_and(|hash| !hash.is_empty())
+    }
+
+    /// 设置或修改便签锁 PIN（4–12 位数字）。
+    pub fn set_lock_pin(&mut self, pin: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if !lock::valid_pin(pin) {
+            return Err(format!(
+                "PIN 需为 {}–{} 位数字。",
+                lock::MIN_PIN_LEN,
+                lock::MAX_PIN_LEN
+            ));
+        }
+        let hash = lock::hash_pin(pin);
+        self.update_settings(cx, |settings| settings.lock_pin_hash = Some(hash));
+        Ok(())
+    }
+
+    /// 校验 PIN 是否与已保存的摘要一致。
+    pub fn verify_lock_pin(&self, pin: &str) -> bool {
+        self.data
+            .settings
+            .lock_pin_hash
+            .as_deref()
+            .is_some_and(|hash| lock::verify_pin(pin, hash))
+    }
+
+    /// 锁定或解除锁定某张便签（锁定前必须先设置 PIN）。
+    pub fn set_note_locked(&mut self, id: &str, locked: bool, cx: &mut Context<Self>) -> bool {
+        if locked && !self.has_lock_pin() {
+            return false;
+        }
+        let Some(note) = self
+            .data
+            .notes
+            .iter_mut()
+            .find(|note| note.id == id && !note.trashed)
+        else {
+            return false;
+        };
+        if note.locked == locked {
+            return false;
+        }
+        note.locked = locked;
+        // 加锁 / 解锁属于保护状态变更，不改变「最近编辑」时间。
+        self.commit(cx);
+        true
+    }
+
+    /// 清除便签锁 PIN，并解除所有便签的锁定状态。
+    pub fn clear_lock_pin(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = self.data.settings.lock_pin_hash.take().is_some();
+        for note in &mut self.data.notes {
+            if note.locked {
+                note.locked = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.commit(cx);
+        }
+        changed
+    }
+
+    // ---------- 待办提醒 ----------
+
+    /// 为某条待办设置（或覆盖）提醒。`text` 是去掉复选框前缀后的待办文字。
+    pub fn set_reminder(
+        &mut self,
+        note_id: &str,
+        text: &str,
+        at: DateTime<Local>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = text.trim();
+        if text.is_empty() || at <= Local::now() {
+            return false;
+        }
+        let Some(note) = self
+            .data
+            .notes
+            .iter_mut()
+            .find(|note| note.id == note_id && !note.trashed)
+        else {
+            return false;
+        };
+        if let Some(reminder) = note.reminders.iter_mut().find(|item| item.text == text) {
+            reminder.at = at;
+            reminder.fired = false;
+        } else {
+            note.reminders.push(Reminder {
+                id: uuid::Uuid::new_v4().to_string(),
+                text: text.to_string(),
+                at,
+                fired: false,
+            });
+        }
+        self.commit(cx);
+        true
+    }
+
+    /// 删除某条待办的提醒。
+    pub fn remove_reminder(&mut self, note_id: &str, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(note) = self
+            .data
+            .notes
+            .iter_mut()
+            .find(|note| note.id == note_id)
+        else {
+            return false;
+        };
+        let before = note.reminders.len();
+        note.reminders.retain(|item| item.text != text);
+        if note.reminders.len() == before {
+            return false;
+        }
+        self.commit(cx);
+        true
+    }
+
+    /// 取出所有已经到时间且尚未提醒的待办提醒，并标记为已提醒。
+    /// 已勾选或已被删除的待办，其提醒会自动取消。
+    pub fn take_due_reminders(
+        &mut self,
+        now: DateTime<Local>,
+        cx: &mut Context<Self>,
+    ) -> Vec<DueReminder> {
+        let mut due = Vec::new();
+        let mut changed = false;
+        for note in &mut self.data.notes {
+            if note.trashed || note.reminders.is_empty() {
+                continue;
+            }
+            let unchecked: HashSet<String> = crate::richtext::todo_items(&note.body)
+                .into_iter()
+                .filter(|(checked, _)| !checked)
+                .map(|(_, text)| text)
+                .collect();
+            let before = note.reminders.len();
+            note.reminders.retain(|reminder| {
+                if reminder.fired {
+                    return true;
+                }
+                if !reminder.text.is_empty() && !unchecked.contains(&reminder.text) {
+                    // 待办已完成、内容已改或已删除：提醒自动失效。
+                    return false;
+                }
+                true
+            });
+            if note.reminders.len() != before {
+                changed = true;
+            }
+            let note_title = if note.locked {
+                "已锁定便签".to_string()
+            } else {
+                note.display_title().to_string()
+            };
+            let mut fired_texts = Vec::new();
+            for reminder in &mut note.reminders {
+                if reminder.fired || reminder.at > now {
+                    continue;
+                }
+                reminder.fired = true;
+                changed = true;
+                let text = if note.locked {
+                    "有一条待办提醒到时间了".to_string()
+                } else if reminder.text.is_empty() {
+                    "便签提醒到时间了".to_string()
+                } else {
+                    reminder.text.clone()
+                };
+                fired_texts.push(text);
+            }
+            for text in fired_texts {
+                due.push(DueReminder {
+                    note_id: note.id.clone(),
+                    note_title: note_title.clone(),
+                    text,
+                });
+            }
+        }
+        if changed {
+            self.commit(cx);
+        }
+        due
+    }
+
+    /// 按当前可见列表的顺序重排手动排序：只改动这些便签在整体顺序里的占位，
+    /// 未显示（其他分类 / 筛选之外）的便签保持相对位置不变。
+    pub fn reorder_manual(
+        &mut self,
+        ordered_visible: &[String],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if ordered_visible.is_empty() {
+            return false;
+        }
+        let visible: HashSet<&str> = ordered_visible.iter().map(String::as_str).collect();
+        let mut entries: Vec<(String, i64, DateTime<Local>)> = self
+            .data
+            .notes
+            .iter()
+            .map(|note| (note.id.clone(), note.manual_order, note.created_at))
+            .collect();
+        entries.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let slots: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| visible.contains(entry.0.as_str()))
+            .map(|(index, _)| index)
+            .collect();
+        if slots.len() != ordered_visible.len() {
+            return false;
+        }
+        let mut new_order: Vec<String> = entries.into_iter().map(|entry| entry.0).collect();
+        for (slot, id) in slots.into_iter().zip(ordered_visible.iter()) {
+            new_order[slot] = id.clone();
+        }
+        let mut changed = false;
+        for (index, id) in new_order.iter().enumerate() {
+            if let Some(note) = self.data.notes.iter_mut().find(|note| &note.id == id) {
+                let position = index as i64 + 1;
+                if note.manual_order != position {
+                    note.manual_order = position;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit(cx);
+        }
+        changed
     }
 
     pub fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) -> Option<bool> {
@@ -1002,8 +1270,11 @@ impl NotesStore {
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let hotkey_result = self.reset_hotkeys(cx);
         let autostart = self.data.settings.autostart;
+        // 便签锁 PIN 不属于普通偏好，重置设置时保留，避免已锁定的便签失去保护。
+        let lock_pin_hash = self.data.settings.lock_pin_hash.clone();
         self.data.settings = Settings {
             autostart,
+            lock_pin_hash,
             ..Settings::default()
         };
         self.data.theme = ThemePref::Light;

@@ -407,6 +407,22 @@ fn replace_range(value: &str, range: Range<usize>, replacement: &str) -> String 
     out
 }
 
+/// 列出正文里的全部待办项：`(是否已完成, 去掉前缀后的文字)`。
+pub fn todo_items(text: &str) -> Vec<(bool, String)> {
+    text.split('\n')
+        .filter_map(|line| parse_todo_line(line))
+        .map(|(checked, rest)| (checked, rest.trim().to_string()))
+        .filter(|(_, item)| !item.is_empty())
+        .collect()
+}
+
+/// 读取正文指定行（0 开始）对应的待办项；不是待办行时返回 `None`。
+pub fn todo_at_line(text: &str, line_index: usize) -> Option<(bool, String)> {
+    let line = text.split('\n').nth(line_index)?;
+    let (checked, rest) = parse_todo_line(line)?;
+    Some((checked, rest.trim().to_string()))
+}
+
 /// 解析待办行前缀，返回 `(是否已完成, 前缀之后的内容)`。
 pub fn parse_todo_line(line: &str) -> Option<(bool, &str)> {
     if let Some(rest) = line.strip_prefix(TODO_OPEN) {
@@ -1089,6 +1105,24 @@ mod tests {
         let toggled_back = toggle_todo_at_line(&toggled, 2).unwrap();
         assert_eq!(toggled_back, "标题\n☑ 买牛奶\n☐ 写周报");
         assert!(toggle_todo_at_line(value, 0).is_none());
+    }
+
+    #[test]
+    fn todo_items_and_lookup_by_line() {
+        let value = "标题\n☐ 买牛奶\n普通行\n☑ 写周报\n☐   ";
+        let items = todo_items(value);
+        assert_eq!(
+            items,
+            vec![
+                (false, "买牛奶".to_string()),
+                (true, "写周报".to_string()),
+            ]
+        );
+        assert_eq!(todo_at_line(value, 1), Some((false, "买牛奶".to_string())));
+        assert_eq!(todo_at_line(value, 3), Some((true, "写周报".to_string())));
+        assert_eq!(todo_at_line(value, 0), None);
+        assert_eq!(todo_at_line(value, 2), None);
+        assert_eq!(todo_at_line(value, 99), None);
     }
 
     #[test]

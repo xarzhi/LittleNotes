@@ -23,6 +23,7 @@ pub enum TrayEvent {
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -37,6 +38,8 @@ mod imp {
     const ICON_ID: u32 = 1;
     /// 自定义回调消息：托盘图标的鼠标事件都会发到隐藏窗口的这个消息上。
     const WM_TRAY: u32 = 0x8000 + 1;
+    /// 自定义消息：请求弹出托盘气泡通知（文本从 NOTIFY_QUEUE 里取）。
+    const WM_TRAY_NOTIFY: u32 = 0x8000 + 2;
 
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
@@ -52,6 +55,8 @@ mod imp {
     const NIF_MESSAGE: u32 = 0x0001;
     const NIF_ICON: u32 = 0x0002;
     const NIF_TIP: u32 = 0x0004;
+    const NIF_INFO: u32 = 0x0010;
+    const NIIF_INFO: u32 = 0x00000001;
 
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTSIZE: u32 = 0x0040;
@@ -71,6 +76,8 @@ mod imp {
     static SENDER: OnceLock<Mutex<Option<UnboundedSender<TrayEvent>>>> = OnceLock::new();
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// 待弹出的气泡通知队列（标题 + 正文），由任意线程写入、托盘线程取出显示。
+    static NOTIFY_QUEUE: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
 
     #[repr(C)]
     struct WndClassExW {
@@ -219,9 +226,41 @@ mod imp {
         }
     }
 
-    /// 在鼠标位置弹出托盘右键菜单，并把选中的项送回主线程。
-    unsafe fn show_menu(hwnd: *mut c_void) {
+    /// 从队列取出下一条通知，用托盘气泡（NIF_INFO）显示出来。
+    unsafe fn show_notification(hwnd: *mut c_void) {
         unsafe {
+            let next = NOTIFY_QUEUE
+                .get()
+                .and_then(|slot| slot.lock().ok().and_then(|mut queue| queue.pop_front()));
+            let Some((title, body)) = next else {
+                return;
+            };
+            let mut data: NotifyIconDataW = std::mem::zeroed();
+            data.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+            data.h_wnd = hwnd;
+            data.u_id = ICON_ID;
+            data.u_flags = NIF_INFO;
+            data.dw_info_flags = NIIF_INFO;
+            let title: String = title.chars().take(60).collect();
+            let body: String = body.chars().take(250).collect();
+            for (slot, unit) in data.sz_info_title[..63]
+                .iter_mut()
+                .zip(title.encode_utf16().chain(Some(0)))
+            {
+                *slot = unit;
+            }
+            for (slot, unit) in data.sz_info[..255]
+                .iter_mut()
+                .zip(body.encode_utf16().chain(Some(0)))
+            {
+                *slot = unit;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    /// 在鼠标位置弹出托盘右键菜单，并把选中的项送回主线程。
+    unsafe fn show_menu(hwnd: *mut c_void) {        unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
@@ -287,6 +326,10 @@ mod imp {
                     WM_RBUTTONUP | WM_CONTEXTMENU => unsafe { show_menu(hwnd) },
                     _ => {}
                 }
+                0
+            }
+            WM_TRAY_NOTIFY => {
+                unsafe { show_notification(hwnd) };
                 0
             }
             other => {
@@ -389,6 +432,24 @@ mod imp {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// 弹出一条托盘气泡通知（任何线程都可以调用；托盘线程负责真正显示）。
+    pub(super) fn notify(title: &str, body: &str) {
+        let queue = NOTIFY_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+        if let Ok(mut queue) = queue.lock() {
+            // 积压时只保留最近 6 条，避免一次涌出大量过期提醒。
+            while queue.len() >= 6 {
+                queue.pop_front();
+            }
+            queue.push_back((title.to_string(), body.to_string()));
+        }
+        let hwnd = TRAY_HWND.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as *mut c_void, WM_TRAY_NOTIFY, 0, 0);
+            }
+        }
+    }
 }
 
 /// 创建托盘图标并在后台线程里处理点击与右键菜单。
@@ -408,5 +469,17 @@ pub fn shutdown() {
     #[cfg(target_os = "windows")]
     {
         imp::shutdown();
+    }
+}
+
+/// 弹出系统托盘气泡通知（用于待办提醒）；非 Windows 平台为空操作。
+pub fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        imp::notify(title, body);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body);
     }
 }

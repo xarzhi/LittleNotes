@@ -27,7 +27,7 @@ use crate::richtext;
 use crate::store::{AppData, Settings, UNCATEGORIZED};
 
 /// 当前数据库结构版本，保存在 `meta.schema_version`。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS notes (
     favorite     INTEGER NOT NULL DEFAULT 0,
     archived     INTEGER NOT NULL DEFAULT 0,
     deleted_at   INTEGER,
+    locked       INTEGER NOT NULL DEFAULT 0,
+    manual_order INTEGER NOT NULL DEFAULT 0,
+    reminders    TEXT NOT NULL DEFAULT '[]',
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL,
     window_x     REAL,
@@ -121,6 +124,24 @@ fn db_err(err: rusqlite::Error) -> String {
     err.to_string()
 }
 
+/// 表里缺列时补上该列，返回是否真的新增了列。
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_err)?;
+    let names: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    if names.iter().any(|name| name == column) {
+        return Ok(false);
+    }
+    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])
+        .map_err(db_err)?;
+    Ok(true)
+}
+
 pub struct Database {
     conn: Connection,
     /// 上次落库时的数据快照，用来算出哪些行真的变了。
@@ -146,6 +167,15 @@ impl Database {
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.pragma_update(None, "foreign_keys", "ON").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+
+        // 旧版本数据库没有后加的列：逐列补齐，不丢失已有数据。
+        ensure_column(&conn, "notes", "locked", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "notes", "manual_order", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "notes", "reminders", "TEXT NOT NULL DEFAULT '[]'")?;
+        // 升级前就存在的便签按创建顺序（rowid）初始化手动排序位置；
+        // 之后新建的便签都会写入非零的次序，不会被这里再次改写。
+        conn.execute("UPDATE notes SET manual_order = rowid WHERE manual_order = 0", [])
+            .map_err(db_err)?;
 
         // 保留的「未分类」分组（不出现在侧边栏，只用来接住被删除分组里的便签）。
         conn.execute(
@@ -225,7 +255,8 @@ impl Database {
                 "SELECT n.id, n.title, n.content, n.color, COALESCE(c.name, ?1),
                         n.pinned, n.favorite, n.archived, n.deleted_at,
                         n.created_at, n.updated_at,
-                        n.window_x, n.window_y, n.window_width, n.window_height
+                        n.window_x, n.window_y, n.window_width, n.window_height,
+                        n.locked, n.manual_order, n.reminders
                  FROM notes n
                  LEFT JOIN categories c ON c.id = n.category_id
                  ORDER BY n.created_at ASC",
@@ -251,6 +282,8 @@ impl Database {
                     }
                     _ => None,
                 };
+                let raw_reminders: String = row.get(17)?;
+                let reminders = serde_json::from_str(&raw_reminders).unwrap_or_default();
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -264,6 +297,9 @@ impl Database {
                     row.get::<_, i64>(9)?,
                     row.get::<_, i64>(10)?,
                     window,
+                    row.get::<_, i64>(15)? != 0,
+                    row.get::<_, i64>(16)?,
+                    reminders,
                 ))
             })
             .map_err(db_err)?;
@@ -283,6 +319,9 @@ impl Database {
                 created_at,
                 updated_at,
                 window,
+                locked,
+                manual_order,
+                reminders,
             ) = row.map_err(db_err)?;
             let (body, styles) = content::decode_or_text(&raw_content);
             let styles = richtext::sanitize_styles(styles, &body);
@@ -302,6 +341,9 @@ impl Database {
                 favorite,
                 archived,
                 trashed: deleted_at.is_some(),
+                locked,
+                manual_order,
+                reminders,
                 created_at: from_millis(created_at),
                 updated_at: from_millis(updated_at),
                 trashed_at: deleted_at.map(from_millis),
@@ -420,12 +462,16 @@ impl Database {
                 ),
                 None => (None, None, None, None),
             };
+            let reminders =
+                serde_json::to_string(&note.reminders).unwrap_or_else(|_| "[]".to_string());
             tx.execute(
                 "INSERT INTO notes (id, title, content, color, category_id,
                                     pinned, favorite, archived, deleted_at,
                                     created_at, updated_at,
-                                    window_x, window_y, window_width, window_height)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                                    window_x, window_y, window_width, window_height,
+                                    locked, manual_order, reminders)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                         ?16, ?17, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     content = excluded.content,
@@ -440,7 +486,10 @@ impl Database {
                     window_x = excluded.window_x,
                     window_y = excluded.window_y,
                     window_width = excluded.window_width,
-                    window_height = excluded.window_height",
+                    window_height = excluded.window_height,
+                    locked = excluded.locked,
+                    manual_order = excluded.manual_order,
+                    reminders = excluded.reminders",
                 params![
                     note.id,
                     note.title,
@@ -457,6 +506,9 @@ impl Database {
                     wy,
                     ww,
                     wh,
+                    note.locked as i64,
+                    note.manual_order,
+                    reminders,
                 ],
             )
             .map_err(db_err)?;
@@ -504,7 +556,7 @@ impl Database {
                 CardDensity::Comfortable => "comfortable",
                 CardDensity::Compact => "compact",
             };
-            let pairs: [(&str, Option<&str>); 11] = [
+            let pairs: [(&str, Option<&str>); 12] = [
                 ("autostart", Some(autostart)),
                 ("font_family", s.font_family.as_deref()),
                 ("hotkey_open_main", s.hotkey_open_main.as_deref()),
@@ -516,6 +568,7 @@ impl Database {
                 ("default_category", s.default_category.as_deref()),
                 ("default_note_size", Some(note_size)),
                 ("card_density", Some(density)),
+                ("lock_pin", s.lock_pin_hash.as_deref()),
             ];
             for (key, value) in pairs {
                 put_setting(&tx, key, value)?;
@@ -602,6 +655,7 @@ impl Database {
             default_category,
             default_note_size,
             card_density,
+            lock_pin_hash: self.get_setting("lock_pin")?,
         })
     }
 
@@ -701,6 +755,14 @@ mod tests {
             favorite: false,
             archived: false,
             trashed: false,
+            locked: true,
+            manual_order: 7,
+            reminders: vec![crate::model::Reminder {
+                id: "r1".to_string(),
+                text: "待办".to_string(),
+                at: now + chrono::Duration::minutes(30),
+                fired: false,
+            }],
             created_at: now,
             updated_at: now,
             trashed_at: None,
@@ -737,6 +799,7 @@ mod tests {
                 default_category: Some("旅行".to_string()),
                 default_note_size: NoteSize::Large,
                 card_density: CardDensity::Compact,
+                lock_pin_hash: Some("test-pin-hash".to_string()),
             },
             open_notes: vec!["n1".to_string(), "n2".to_string()],
         }
@@ -786,6 +849,16 @@ mod tests {
             assert_eq!(got.created_at.timestamp_millis(), want.created_at.timestamp_millis());
             assert_eq!(got.updated_at.timestamp_millis(), want.updated_at.timestamp_millis());
             assert_eq!(got.window, want.window);
+            assert_eq!(got.locked, want.locked);
+            assert_eq!(got.manual_order, want.manual_order);
+            assert_eq!(got.reminders.len(), want.reminders.len());
+            for (a, b) in got.reminders.iter().zip(&want.reminders) {
+                assert_eq!(a.id, b.id);
+                assert_eq!(a.text, b.text);
+                assert_eq!(a.fired, b.fired);
+                assert_eq!(a.at.timestamp_millis(), b.at.timestamp_millis());
+            }
+            assert_eq!(loaded.settings.lock_pin_hash.as_deref(), Some("test-pin-hash"));
         }
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
