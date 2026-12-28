@@ -528,7 +528,13 @@ pub fn format_edited_at(t: DateTime<Local>, now: DateTime<Local>) -> String {
     } else if day_diff == 1 {
         format!("昨天 {:02}:{:02}", t.hour(), t.minute())
     } else if t.year() == now.year() {
-        t.format("%-m月%-d日 {:02}:%M").to_string()
+        format!(
+            "{}月{}日 {:02}:{:02}",
+            t.month(),
+            t.day(),
+            t.hour(),
+            t.minute()
+        )
     } else {
         t.format("%Y年%-m月%-d日").to_string()
     }
@@ -829,6 +835,15 @@ mod tests {
         assert_eq!(format_time(local(2026, 12, 22, 8, 0), now), "周二 08:00");
         assert_eq!(format_time(local(2026, 12, 10, 8, 0), now), "12月10日");
         assert_eq!(format_time(local(2025, 12, 10, 8, 0), now), "2025年12月10日");
+    }
+
+    #[test]
+    fn edited_at_formatting_keeps_clock_time() {
+        let now = local(2026, 12, 28, 19, 57);
+        assert_eq!(format_edited_at(local(2026, 12, 28, 9, 5), now), "今天 09:05");
+        assert_eq!(format_edited_at(local(2026, 12, 27, 22, 10), now), "昨天 22:10");
+        assert_eq!(format_edited_at(local(2026, 12, 25, 2, 12), now), "12月25日 02:12");
+        assert_eq!(format_edited_at(local(2025, 12, 10, 8, 0), now), "2025年12月10日");
     }
 
     #[test]
